@@ -22,8 +22,8 @@ from model.utils.ops import get_panorama_ray_directions, get_rays
 
 test_datasets = [{'name': 'm3d', 'dis': 0.1}, {'name': 'm3d', 'dis': 0.25}, {'name': 'm3d', 'dis': 0.5}, {'name': 'm3d', 'dis': 0.75}, {'name': 'm3d', 'dis': 1.0}, {'name': 'residential', 'dis': 0.15}, {'name': 'replica', 'dis': 0.5}]
 roots = [Path('/data/qiwei/nips25/pano_grf')]
-pano_width = 512
-pano_height = 256
+pano_width = 1024
+pano_height = 512
 
 class DatasetMP3D(Dataset):
     def __init__(

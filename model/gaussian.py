@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from pano2cube import Equirec2Cube, Cube2Equirec
 
-renderer_type = 'panorama' # "vanilla" or "panorama"
+renderer_type = "panorama" # "vanilla" or "panorama"
 
 if renderer_type == 'panorama':
     from pano_gaussian import (
@@ -148,8 +148,10 @@ class GaussianRenderer:
         **kwargs,
     ):  
         self.renderer_type = renderer_type
-
-        self.resolution = resolution
+        if renderer_type == 'panorama':
+            self.resolution = resolution
+        else:
+            self.resolution = [int(resolution[0]/2), int(resolution[1]/4)]
         self.znear = znear
         self.zfar = zfar
         self.bg_color = torch.tensor([0, 0, 0], dtype=torch.float32, device="cuda")
@@ -157,8 +159,37 @@ class GaussianRenderer:
         self.normal_module = Depth2Normal().to(device)
 
         self.setup_functions()
-        self.C2E = Cube2Equirec(cube_length=80, equ_h=160)
+        self.C2E = Cube2Equirec(cube_length=resolution[0] // 2, equ_h=resolution[1] // 2)
+        self.extrinsics = torch.tensor([[[ 1.,  0.,  0.,  0.],
+                                        [ 0.,  1.,  0.,  0.],
+                                        [ 0.,  0.,  1.,  0.],
+                                        [ 0.,  0.,  0.,  1.]],
 
+                                        [[ 0.,  0., -1.,  0.],
+                                        [ 0.,  1.,  0.,  0.],
+                                        [ 1.,  0.,  0.,  0.],
+                                        [ 0.,  0.,  0.,  1.]],
+
+                                        [[-1.,  0.,  0.,  0.],
+                                        [ 0.,  1.,  0.,  0.],
+                                        [-0.,  0., -1.,  0.],
+                                        [ 0.,  0.,  0.,  1.]],
+
+                                        [[ 0.,  0.,  1.,  0.],
+                                        [ 0.,  1.,  0.,  0.],
+                                        [-1.,  0.,  0.,  0.],
+                                        [ 0.,  0.,  0.,  1.]],
+
+                                        [[ 1.,  0.,  0.,  0.],
+                                        [ 0.,  0.,  1.,  0.],
+                                        [ 0., -1.,  0.,  0.],
+                                        [ 0.,  0.,  0.,  1.]],
+
+                                        [[ 1.,  0.,  0.,  0.],
+                                        [ 0.,  0., -1.,  0.],
+                                        [ 0.,  1.,  0.,  0.],
+                                        [ 0.,  0.,  0.,  1.]]]
+                                    ) ### w2c
     def setup_functions(self):
         def build_covariance_from_scaling_rotation(scaling, scaling_modifier, rotation):
             L = build_scaling_rotation(scaling_modifier * scaling, rotation)
@@ -199,6 +230,13 @@ class GaussianRenderer:
             fovy = fovx
 
         device = gaussians.device
+
+        if self.renderer_type == "vanilla":
+            c2b = torch.inverse(self.extrinsics).to(c2w.device)
+            c2w = c2w[:, :, None, :, :] @ c2b[None, None, :, :, :] # B V 6 4 4
+            c2w = c2w.reshape(c2w.shape[0], -1, 4, 4)
+            fovx = fovx.repeat(1,6)
+            fovy = fovy.repeat(1,6)
         B, V = c2w.shape[:2]
 
         # loop of loop...

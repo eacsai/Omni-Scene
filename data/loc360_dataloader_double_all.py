@@ -106,7 +106,7 @@ def three_sample(scene, extrinsics, times_per_scene, stage="train", i=0):
         # When testing, always use the full gap.
         min_gap = max_gap = 4
     else:
-        min_gap = max_gap = 3
+        min_gap = max_gap = 4
     max_gap = min(num_views - 1, min_gap)
 
     # Pick the gap between the context views.
@@ -131,12 +131,113 @@ def three_sample(scene, extrinsics, times_per_scene, stage="train", i=0):
             device='cpu',
         ).item()
     index_context_right = index_context_left + context_gap
-    index_context_mid = index_context_left + context_gap//2
     # index_target = torch.arange(
     #         index_context_left + 1,
     #         index_context_right,
     #         device='cpu',
     #     )
+
+    index_target = torch.arange(
+        index_context_left + 1,
+        index_context_right,
+        device='cpu',
+    )
+
+    return (
+        torch.tensor((index_context_left, index_context_right-1, index_context_right)),
+        index_target,
+    )
+
+
+def four_sample(scene, extrinsics, times_per_scene, stage="train", i=0):
+    num_views, _, _ = extrinsics.shape
+    # Compute the context view spacing based on the current global step.
+    if stage == "val":
+        # When testing, always use the full gap.
+        min_gap = max_gap = 5
+    else:
+        min_gap = max_gap = 5
+    max_gap = min(num_views - 1, min_gap)
+
+    # Pick the gap between the context views.
+    # NOTE: we keep the bug untouched to follow initial pixelsplat cfgs
+
+    context_gap = torch.randint(
+        min_gap,
+        max_gap + 1,
+        size=tuple(),
+        device='cpu',
+    ).item()
+
+    # Pick the left and right context indices.
+
+    if stage == "val":
+        index_context_left = (num_views - context_gap - 1) * i / max((times_per_scene - 1), 1)
+        index_context_left = int(index_context_left)
+    else:
+        index_context_left = torch.randint(
+            num_views - context_gap,
+            size=tuple(),
+            device='cpu',
+        ).item()
+    index_context_right = index_context_left + context_gap
+    # index_target = torch.arange(
+    #         index_context_left + 1,
+    #         index_context_right,
+    #         device='cpu',
+    #     )
+
+    index_target = torch.arange(
+        index_context_left + 1,
+        index_context_right,
+        device='cpu',
+    )
+
+    return (
+        torch.tensor((index_context_left, index_context_left+1, index_context_right-1, index_context_right)),
+        index_target,
+    )
+
+
+def sample(scene, extrinsics, times_per_scene, stage="train", gap=2, i=0):
+    num_views, _, _ = extrinsics.shape
+    # Compute the context view spacing based on the current global step.
+    if stage == "val":
+        # When testing, always use the full gap.
+        min_gap = max_gap = gap
+    else:
+        min_gap = max_gap = gap
+    max_gap = min(num_views - 1, min_gap)
+
+    # Pick the gap between the context views.
+    # NOTE: we keep the bug untouched to follow initial pixelsplat cfgs
+
+    context_gap = torch.randint(
+        min_gap,
+        max_gap + 1,
+        size=tuple(),
+        device='cpu',
+    ).item()
+
+    # Pick the left and right context indices.
+
+    if stage == "val":
+        index_context_left = (num_views - context_gap - 1) * i / max((times_per_scene - 1), 1)
+        index_context_left = int(index_context_left)
+    else:
+        index_context_left = torch.randint(
+            num_views - context_gap,
+            size=tuple(),
+            device='cpu',
+        ).item()
+    index_context_right = index_context_left + context_gap
+
+    index_context = torch.arange(
+        start=index_context_left,
+        end=index_context_right + 1,
+        step=2, # 步长为1
+        device='cpu', # 指定设备
+    )
 
     index_target = torch.arange(
         index_context_left,
@@ -145,7 +246,7 @@ def three_sample(scene, extrinsics, times_per_scene, stage="train", i=0):
     )
 
     return (
-        torch.tensor((index_context_left, index_context_mid, index_context_right)),
+        index_context,
         index_target,
     )
 

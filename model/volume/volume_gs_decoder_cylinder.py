@@ -267,7 +267,7 @@ class VolumeGaussianDecoderCylinder(BaseModule):
         ) # [bs, view, num_points]
 
         depths_sampled = F.grid_sample(
-            source_depths.view(b*v, 1, h, w), 
+            source_depths.reshape(b*v, 1, h, w), 
             self.normalize(pixel_locations.view(b*v, 1, -1, 2), h, w), 
             align_corners=False
         )
@@ -288,7 +288,7 @@ class VolumeGaussianDecoderCylinder(BaseModule):
         mask_in_front = mask_in_front.unsqueeze(dim=3).repeat(1, 1, 1, local_h*local_w).contiguous() # [bs, view, num_points, local_h*local_w]
         mask_in_front = mask_in_front.view(b, v, -1) # [bs, view, num_points*local_h*local_w]
 
-        rgbs_sampled = F.grid_sample(source_imgs.view(b*v,3,h,w), 
+        rgbs_sampled = F.grid_sample(source_imgs.reshape(b*v,3,h,w), 
                                      normalized_pixel_locations.view(b*v,1,-1,2), 
                                      align_corners=False
         ) # [bs*v, 3, num_points*local_h*local_w]

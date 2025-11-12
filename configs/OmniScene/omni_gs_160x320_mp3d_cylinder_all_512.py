@@ -23,7 +23,7 @@ warmup_steps = 500
 mixed_precision = "no"
 gradient_accumulation_steps = 1
 # resume_from = '/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume_new/checkpoint-27000/model.safetensors'
-resume_from = "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all_new/checkpoint-27000/model.safetensors"
+resume_from = "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all/checkpoint-39000/model.safetensors"
 # resume_from = '/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all_random/checkpoint-42000/model.safetensors'
 # resume_from = False
 report_to = "tensorboard"
@@ -32,7 +32,7 @@ volume_only = False
 use_checkpoint = True
 seed = 0
 use_center, use_first, use_last = True, False, False
-resolution = [256, 512]
+resolution = [512, 1024]
 # point_cloud_range = [-20.0, -20.0, -3.0, 20.0, 20.0, 3.0]
 
 point_cloud_range = [0.0, 0.0, -3.0, 16.0, 6.28, 3.0] # r, phi, z
@@ -49,9 +49,9 @@ dataset_params = dict(
     use_center=use_center,
     use_first=use_first,
     use_last=use_last,
-    batch_size_train=3,
-    batch_size_val=3,
-    batch_size_test=6,
+    batch_size_train=1,
+    batch_size_val=1,
+    batch_size_test=2,
     num_workers=32,
     num_workers_val=32,
     num_workers_test=32
@@ -80,9 +80,9 @@ loss_args = dict(
     weight_recon=1.0,
     weight_perceptual=0.05,
     weight_depth_abs=0.1,
-    weight_recon_vol=0.0,
-    weight_perceptual_vol=0.0,
-    weight_depth_abs_vol=0.0,
+    weight_recon_vol=1.0,
+    weight_perceptual_vol=0.05,
+    weight_depth_abs_vol=0.1,
     weight_volume_loss=0.0 #0.1
 )
 
@@ -94,9 +94,9 @@ num_heads = 8
 num_layers = 1
 _ffn_dim_ = _dim_ * 2
 
-tpv_theta_ = 64  # theta
+tpv_theta_ = 128  # theta
 tpv_r_ = 16  # r
-tpv_z_ = 32  # z
+tpv_z_ = 64  # z
 
 gpv = 3
 
@@ -182,14 +182,19 @@ model = dict(
     volume_only=volume_only,
     backbone=dict(
         type='BackboneResnet',
-        d_in=3,),
+        feature_channels=[128, 96, 64, 32],
+        num_transformer_layers=6,
+        ffn_dim_expansion=4,
+        no_cross_attn=False,
+        num_head=1,
+    ),
     pixel_gs=dict(
         type="PixelGaussian",
         use_checkpoint=use_checkpoint,
-        in_embed_dim=_dim_,
-        out_embed_dims=[_dim_, _dim_*2, _dim_*4, _dim_*4],
-        near=near,
-        far=far
+        image_height=resolution[0],
+        patchs_height=1,
+        patchs_width=1,
+        gh_cnn_layers=3,
     ),
     volume_gs=dict(
         type="VolumeGaussianCylinder",

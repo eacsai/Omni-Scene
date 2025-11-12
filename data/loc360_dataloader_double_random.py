@@ -32,93 +32,53 @@ w2w = torch.tensor([  #  X -> X, Z -> Y, Y -> -Z
     [0, 0, 0, 1],
 ]).float()
 
-def one_sample(scene, extrinsics, stage="train", i=0):
+def sample(scene, extrinsics, times_per_scene, stage="train", gap=5, i=0):
     num_views, _, _ = extrinsics.shape
-    context_gap = 4
-
-    # Pick the left and right context indices.
-
+    # Compute the context view spacing based on the current global step.
     if stage == "val":
-        index_context_left = (num_views - context_gap - 1) * (i+1) / max((100 + 1), 1)
-        index_context_left = int(index_context_left)
+        # When testing, always use the full gap.
+        min_gap = max_gap = gap
     else:
-        index_context_left = torch.randint(context_gap, (num_views - context_gap - 1), (1,)).item()
-
-    return (
-        torch.tensor([index_context_left]),
-        torch.tensor((index_context_left - context_gap//2, index_context_left, index_context_left + context_gap//2)),
-    )
-
-def two_sample(scene, extrinsics, times_per_scene, stage="train", i=0, global_step=0, total_steps=5000 * 6):
-    num_views, _, _ = extrinsics.shape
-    global_step = 30000
-    if stage == "val":
-        # When testing, always use a fixed, larger gap.
-        min_gap = max_gap = 3
-    else:
-        # --- CURRICULUM LEARNING LOGIC ---
-        # Define the start and end gaps for the curriculum
-        start_gap = 2
-        end_gap = 5
-        
-        # Linearly increase the max_gap from start_gap to end_gap over the total_steps
-        progress = min(global_step / total_steps, 1.0)
-        current_max_gap = start_gap + (end_gap - start_gap) * progress
-        
-        # The gap will be an integer between start_gap and the current_max_gap
-        min_gap = start_gap
-        max_gap = int(round(current_max_gap))
-        # --- END OF CURRICULUM LOGIC ---
-
-    # Ensure max_gap does not exceed the number of available views
-    max_gap = min(num_views - 1, max_gap)
-    
-    # If the scene is too short for the minimum gap, you might want to skip it or use a smaller gap
-    if max_gap < min_gap:
-        raise ValueError("Example does not have enough frames!")
+        min_gap = max_gap = gap
+    max_gap = min(num_views - 1, min_gap)
 
     # Pick the gap between the context views.
-    context_gap = max_gap
+    # NOTE: we keep the bug untouched to follow initial pixelsplat cfgs
+
+    context_gap = torch.randint(
+        min_gap,
+        max_gap + 1,
+        size=tuple(),
+        device='cpu',
+    ).item()
 
     # Pick the left and right context indices.
     if stage == "val":
-        # For validation, iterate through the scene deterministically
         index_context_left = (num_views - context_gap - 1) * i / max((times_per_scene - 1), 1)
         index_context_left = int(index_context_left)
     else:
-        # For training, pick a random starting point
         index_context_left = torch.randint(
-            0,
             num_views - context_gap,
             size=tuple(),
             device='cpu',
         ).item()
     index_context_right = index_context_left + context_gap
 
-    if stage == "val":
-        index_target = torch.arange(
-            index_context_left,
-            index_context_right + 1,
-            device='cpu',
-        )
-    else:
-        index_target = torch.arange(
-            index_context_left,
-            index_context_right + 1,
-            device='cpu',
-        )
-        if len(index_target) < 6:
-            padding_needed = 6 - len(index_target)
-            padding = torch.full(
-                (padding_needed,),
-                index_context_left + 1,
-                dtype=index_target.dtype,
-                device=index_target.device,
-            )
-            index_target = torch.cat((index_target, padding))
+    index_context = torch.arange(
+        start=index_context_left,
+        end=index_context_right + 1,
+        step=3, # 步长为1
+        device='cpu', # 指定设备
+    )
+
+    index_target = torch.arange(
+        index_context_left,
+        index_context_right + 1,
+        device='cpu',
+    )
 
     return (
-        torch.tensor((index_context_left, index_context_right)),
+        index_context,
         index_target,
     )
 
@@ -153,7 +113,6 @@ class Dataset360Loc(IterableDataset):
         self.times_per_scene = 1000 if self.stage == "train" else 10
         self.load_images = True
         self.direction = get_panorama_ray_directions(self.height, self.width)
-        self.global_step = 0
 
     def shuffle(self, lst: list) -> list:
         indices = torch.randperm(len(lst))
@@ -196,23 +155,23 @@ class Dataset360Loc(IterableDataset):
                 images = self.convert_images(images_path)
 
             for i in range(self.times_per_scene):
-                context_indices, target_indices = two_sample(
+                gap = 6
+                context_indices, target_indices = sample(
                     scene,
                     extrinsics_orig,
                     self.times_per_scene,
                     stage=self.stage,
                     i=i,
-                    global_step=self.global_step,
+                    gap=gap
                 )
-                
                 if context_indices is None:
                     break
-                self.global_step += 1
+
 
                 # Resize the world to make the baseline 1.
                 context_extrinsics = extrinsics_orig[context_indices]
                 target_extrinsics = extrinsics_orig[target_indices]
-                ref_extrinsics = context_extrinsics[:1]
+                ref_extrinsics = target_extrinsics[:1]
                 target_extrinsics_relative = torch.inverse(ref_extrinsics) @ target_extrinsics
                 context_extrinsics_relative = torch.inverse(ref_extrinsics) @ context_extrinsics
                 # target_extrinsics_relative = w2w.T @ target_extrinsics_relative @ w2w
@@ -237,18 +196,20 @@ class Dataset360Loc(IterableDataset):
                 confs_m_path = []
                 if self.stage == "train":
                     for i in index:
-                        depths_path.append(str(images_path[i]).replace('image', 'depth_metric').replace('.jpg', '_depth.npy'))
+                        depths_path.append(str(images_path[i]).replace('image', 'depthanywhere').replace('.jpg', '_depth_anywhere.png'))
                         depths_m_path.append(str(images_path[i]).replace('image', 'depth_metric').replace('.jpg', '_depth.npy'))
                         confs_m_path.append(str(images_path[i]).replace('image', 'depth_metric').replace('.jpg', '_conf.npy'))
                 else:
-                    depths_path = [example_path / 'depth_metric' / frames[i].replace('.jpg', '_depth.npy') for i in index]
+                    depths_path = [example_path / 'depthanywhere' / frames[i].replace('.jpg', '_depth_anywhere.png') for i in index]
                     depths_m_path = [example_path / 'depth_metric' / frames[i].replace('.jpg', '_depth.npy') for i in index]
                     confs_m_path = [example_path / 'depth_metric' / frames[i].replace('.jpg', '_conf.npy') for i in index]
 
                 target_index = len(context_indices)
 
-                context_depths = self.convert_depths(depths_path[:target_index])
-                target_depths = self.convert_depths(depths_path[target_index:])
+                context_depths = self.convert_images(depths_path[:target_index])
+                target_depths = self.convert_images(depths_path[target_index:])
+                context_depths = context_depths.clamp(min=0.)
+                target_depths = target_depths.clamp(min=0.)
                 # metric depth path
                 # depths_path = [str(scene_path / v / 'depth.png') for v in views]
                 context_m_depths = self.convert_depths(depths_m_path[:target_index])
@@ -407,53 +368,3 @@ def load_360Loc_data(batch_size, stage='train'):
     # val_dataloader = DataLoader(val_set, batch_size=batch_size, shuffle=False)
 
     return dataloader
-
-def ply_post_opencv(data):
-    # 提取每一张图片的平移向量（最后一列）
-    camera_positions = data[:, :, 3].numpy()
-
-    # 提取 X 和 Y 坐标
-    x = camera_positions[:, 0]
-    y = camera_positions[:, 2]
-
-    # 创建一个 2D 绘图
-    plt.figure()
-
-    # 绘制相机轨迹
-    plt.plot(x, y, marker='o', color='b', label='Camera Trajectory')
-    # 设置 X 和 Y 坐标轴比例一致
-    plt.axis('equal')
-    # 添加标签和标题
-    plt.xlabel('X Position')
-    plt.ylabel('Y Position')
-    plt.title('Camera Movement in XY Plane')
-    plt.legend()
-
-    # 如果需要保存图形，可以使用以下命令
-    plt.savefig("camera_trajectory_xy1.png", dpi=300)
-    plt.close()
-
-def ply_post(data):
-    # 提取每一张图片的平移向量（最后一列）
-    camera_positions = data[:, :, 3].numpy()
-
-    # 提取 X 和 Y 坐标
-    x = camera_positions[:, 0]
-    y = camera_positions[:, 1]
-
-    # 创建一个 2D 绘图
-    plt.figure()
-
-    # 绘制相机轨迹
-    plt.plot(x, y, marker='o', color='b', label='Camera Trajectory')
-    # 设置 X 和 Y 坐标轴比例一致
-    plt.axis('equal')
-    # 添加标签和标题
-    plt.xlabel('X Position')
-    plt.ylabel('Y Position')
-    plt.title('Camera Movement in XY Plane')
-    plt.legend()
-
-    # 如果需要保存图形，可以使用以下命令
-    plt.savefig("camera_trajectory_xy2.png", dpi=300)
-    plt.close()

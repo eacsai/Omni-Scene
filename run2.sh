@@ -25,12 +25,12 @@ python evaluate_mp3d.py \
 python evaluate_mp3d.py \
     --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_pixel.py \
     --output-dir /home/qiwei/ICLR25/workdirs/omni_gs_160x320_mp3d_cylinder_double_pixel_random \
-    --load-from "checkpoint-45000"
+    --load-from "checkpoint-9000"
 
 python evaluate_mp3d.py \
     --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_all.py \
     --output-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all_random \
-    --load-from "checkpoint-45000"
+    --load-from "checkpoint-21000"
 
 python evaluate_mp3d_double.py \
     --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_all.py \
@@ -51,6 +51,15 @@ python train_mp3d_cylinder_double.py \
      --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_all.py \
      --work-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all
 
+python train_360Loc_cylinder_double_all.py \
+    --py-config "configs/OmniScene/omni_gs_160x320_360Loc_cylinder_all.py" \
+    --work-dir "/data/qiwei/nips25/workdirs/omni_gs_160x320_360Loc_Cylinder_Double_All2"
+
+python train_360Loc_cylinder_double_all.py \
+    --py-config "configs/OmniScene/omni_gs_160x320_360Loc_cylinder_pixel.py" \
+    --work-dir "/data/qiwei/nips25/workdirs/omni_gs_160x320_360Loc_Cylinder_Double_Pixel"
+
+
 # eval
 
 python evaluate_mp3d_double.py \
@@ -63,3 +72,33 @@ python evaluate_mp3d_double.py \
     --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_volume.py \
     --output-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume \
     --load-from "checkpoint-36000"
+
+python evaluate_mp3d_double.py \
+    --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_all.py \
+    --output-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all \
+    --load-from "checkpoint-27000"
+
+python evaluate_mp3d_double_512.py \
+    --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_all_512.py \
+    --output-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all \
+    --load-from "checkpoint-39000"
+
+python evaluate_360Loc_double_all.py \
+    --py-config "configs/OmniScene/omni_gs_160x320_360Loc_cylinder_all.py" \
+    --output-dir "/data/qiwei/nips25/workdirs/omni_gs_160x320_360Loc_Cylinder_Double_All1" \
+    --load-from "checkpoint-21000"
+
+python evaluate_360Loc_double_all.py \
+    --py-config "configs/OmniScene/omni_gs_160x320_360Loc_cylinder_all.py" \
+    --output-dir "/data/qiwei/nips25/workdirs/omni_gs_160x320_360Loc_Cylinder_Double_All2" \
+    --load-from "checkpoint-33000"
+
+python evaluate_360Loc_double_all.py \
+    --py-config "configs/OmniScene/omni_gs_160x320_360Loc_cylinder_all.py" \
+    --output-dir "/data/qiwei/nips25/workdirs/omni_gs_160x320_360Loc_Cylinder_Double_All3" \
+    --load-from "checkpoint-21000"
+
+python evaluate_360Loc_double_all.py \
+    --py-config "configs/OmniScene/omni_gs_160x320_360Loc_cylinder_pixel.py" \
+    --output-dir "/data/qiwei/nips25/workdirs/omni_gs_160x320_360Loc_Cylinder_Double_Pixel" \
+    --load-from "checkpoint-21000"

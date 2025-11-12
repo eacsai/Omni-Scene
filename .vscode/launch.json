@@ -89,7 +89,18 @@
                 "--work-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_360Loc_Cylinder_Double_All1",
             ],
             "console": "integratedTerminal",
-        },                  
+        },
+        {
+            "name": "Debug OmniScene Train 360Loc_Panorama_Double_Pixel",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "args": [
+                "--py-config", "configs/OmniScene/omni_gs_160x320_360Loc_cylinder_pixel.py",
+                "--work-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_360Loc_Cylinder_Double_Pixel",
+            ],
+            "console": "integratedTerminal",
+        },                      
         {
             "name": "Debug OmniScene Train MP3D_Panorama_Spherical_Double_Volume",
             "type": "debugpy",
@@ -123,7 +134,7 @@
             "program": "${file}",
             "args": [
                 // "--config-file", "accelerate_config.yaml",
-                "--py-config", "configs/OmniScene/omni_gs_160x320_mp3d_cylinder_double_pixel.py",
+                "--py-config", "configs/OmniScene/omni_gs_160x320_mp3d_cylinder_pixel.py",
                 "--output-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_pixel",
                 "--load-from", "checkpoint-36000"
             ],
@@ -137,21 +148,21 @@
             "args": [
                 // "--config-file", "accelerate_config.yaml",
                 "--py-config", "configs/OmniScene/omni_gs_160x320_mp3d_cylinder_all.py",
-                "--output-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all_new",
+                "--output-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all",
                 "--load-from", "checkpoint-39000"
             ],
             "console": "integratedTerminal",
         },
         {
-            "name": "Debug OmniScene Test MP3D_Panorama_Cylinder",
+            "name": "Debug OmniScene Test MP3D_Panorama_Cylinder_Double_All_512",
             "type": "debugpy",
             "request": "launch",
             "program": "${file}",
             "args": [
                 // "--config-file", "accelerate_config.yaml",
-                "--py-config", "configs/OmniScene/omni_gs_160x320_mp3d_cylinder_volume_pixel.py",
-                "--output-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_volume_pixel",
-                "--load-from", "checkpoint-36000"
+                "--py-config", "configs/OmniScene/omni_gs_160x320_mp3d_cylinder_all_512.py",
+                "--output-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all",
+                "--load-from", "checkpoint-39000"
             ],
             "console": "integratedTerminal",
         },        
@@ -176,8 +187,34 @@
             "args": [
                 // "--config-file", "accelerate_config.yaml",
                 "--py-config", "configs/OmniScene/omni_gs_160x320_mp3d_cylinder_volume.py",
-                "--output-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume_random",
+                "--output-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume",
                 "--load-from", "checkpoint-3000"
+            ],
+            "console": "integratedTerminal",
+        },
+        {
+            "name": "Debug OmniScene Test MP3D_Panorama_Decare_Double_Volume",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "args": [
+                // "--config-file", "accelerate_config.yaml",
+                "--py-config", "configs/OmniScene/omni_gs_160x320_mp3d_decare_volume.py",
+                "--output-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_decare_double_volume",
+                "--load-from", "checkpoint-15000"
+            ],
+            "console": "integratedTerminal",
+        },
+        {
+            "name": "Debug OmniScene Test MP3D_Panorama_Spherical_Double_Volume",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "args": [
+                // "--config-file", "accelerate_config.yaml",
+                "--py-config", "configs/OmniScene/omni_gs_160x320_mp3d_spherical_volume.py",
+                "--output-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_spherical_double_volume",
+                "--load-from", "checkpoint-15000"
             ],
             "console": "integratedTerminal",
         },
@@ -191,6 +228,19 @@
                 "--py-config", "configs/OmniScene/omni_gs_160x320_360Loc_cylinder_all.py",
                 "--output-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_360Loc_Cylinder_Double_All1",
                 "--load-from", "checkpoint-27000"
+            ],
+            "console": "integratedTerminal",
+        },
+        {
+            "name": "Debug OmniScene Test 360Loc_Panorama_Pixel",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "args": [
+                // "--config-file", "accelerate_config.yaml",
+                "--py-config", "configs/OmniScene/omni_gs_160x320_360Loc_cylinder_pixel.py",
+                "--output-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_360Loc_Cylinder_Double_Pixel",
+                "--load-from", "checkpoint-3000"
             ],
             "console": "integratedTerminal",
         },
