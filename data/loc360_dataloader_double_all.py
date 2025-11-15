@@ -403,6 +403,7 @@ class Dataset360Loc(IterableDataset):
                 fx, fy, cx, cy = 0.25, 0.5, 0.5, 0.5
                 
                 input_dict_pix = {
+                    "depth": context_depths,
                     "depth_m": context_m_depths, 
                     "conf_m": context_m_confs,
                     "ck": torch.zeros(1,3,3), 

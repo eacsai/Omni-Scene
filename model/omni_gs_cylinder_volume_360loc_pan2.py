@@ -76,8 +76,8 @@ class OmniGaussianCylinderVolume360LocPan2(BaseModule):
         # record runtime
         self.benchmarker = Benchmarker()
 
-        self.E2C = Equirec2Cube(equ_h=160, equ_w=320, cube_length=self.camera_args['resolution'][0])
-        self.C2E = Cube2Equirec(cube_length=40, equ_h=80)
+        # self.E2C = Equirec2Cube(equ_h=160, equ_w=320, cube_length=self.camera_args['resolution'][0])
+        # self.C2E = Cube2Equirec(cube_length=40, equ_h=80)
 
     def extract_img_feat(self, img, depths_in, confs_in, pluckers, viewmats, status="train"):
         """Extract features of images."""
@@ -141,6 +141,7 @@ class OmniGaussianCylinderVolume360LocPan2(BaseModule):
         data_dict["c2ws"] = batch["inputs_pix"]["c2w"].to(device_id, dtype=self.dtype)
         data_dict["cks"] = batch["inputs_pix"]["ck"].to(device_id, dtype=self.dtype)
         data_dict["depths"] = batch["inputs_pix"]["depth_m"].to(device_id, dtype=self.dtype)
+        # data_dict["depths"] = batch["inputs_pix"]["depth"].to(device_id, dtype=self.dtype) * 80.0
         data_dict["confs"] = batch["inputs_pix"]["conf_m"].to(device_id, dtype=self.dtype)
         # for volume-gs
         img_metas = []
@@ -179,6 +180,7 @@ class OmniGaussianCylinderVolume360LocPan2(BaseModule):
         data_dict["output_imgs"] = batch["outputs"]["rgb"].to(device_id, dtype=self.dtype)
         data_dict["output_depths"] = batch["outputs"]["depth"].to(device_id, dtype=self.dtype)
         data_dict["output_depths_m"] = batch["outputs"]["depth_m"].to(device_id, dtype=self.dtype)
+        # data_dict["output_depths_m"] = batch["outputs"]["depth"].to(device_id, dtype=self.dtype) * 80.0
         data_dict["output_confs_m"] = batch["outputs"]["conf_m"].to(device_id, dtype=self.dtype)
         depth_m = rearrange(batch["outputs"]["depth_m"], "b v c h w -> b v h w c")
         data_dict["output_positions"] = (batch["outputs"]["rays_o"] + batch["outputs"]["rays_d"] * \

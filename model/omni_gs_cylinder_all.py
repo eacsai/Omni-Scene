@@ -565,6 +565,12 @@ class OmniGaussianCylinderAll(BaseModule):
         output_imgs = render_pkg_fuse["image"] # b v 3 h w
         output_depths = render_pkg_fuse["depth"].squeeze(2) # b v h w
 
+        test_img = to_pil_image(render_pkg_fuse["image"][0,1].clip(min=0, max=1))    
+        test_img.save('render_fuse_mp3d_all.png')
+        test_img = to_pil_image(data_dict["output_imgs"][0,1].clip(min=0, max=1))    
+        test_img.save('render_gt_mp3d_all.png')
+
+
         target_imgs = data_dict["output_imgs"] # b v 3 h w
         target_depths = data_dict["output_depths"] # b v h w
         target_depths_m = data_dict["output_depths_m"] # b v h w

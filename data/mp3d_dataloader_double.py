@@ -158,8 +158,9 @@ class DatasetMP3D(Dataset):
                             output_directions, extrinsics[target_indices], keepdim=True, normalize=False)
         
         input_dict_pix = {
-            "depth_m": context_m_depths, 
-            "conf_m": context_m_confs,
+            "depth": context_depths,  # [B, 1, H, W]
+            "depth_m": context_m_depths, # [B, 1, H, W]
+            "conf_m": context_m_confs, # [B, 1, H, W]
             "ck": torch.zeros(1,3,3), 
             "c2w": extrinsics[context_indices],
             "cx": torch.tensor([cx]), 
@@ -173,12 +174,12 @@ class DatasetMP3D(Dataset):
         input_dict_vol = {"w2i": torch.inverse(extrinsics[context_indices])}
 
         output_dict = {
-            "rgb": target_images, 
-            "depth": target_depths,
-            "depth_m": target_m_depths, 
-            "conf_m": target_m_confs,
-            "c2w": extrinsics[target_indices], 
-            "fovx": output_fovxs, 
+            "rgb": target_images,  # [B, 3, H, W]
+            "depth": target_depths,  # [B, 1, H, W]
+            "depth_m": target_m_depths,  # [B, 1, H, W]
+            "conf_m": target_m_confs,  # [B, 1, H, W]
+            "c2w": extrinsics[target_indices],  # [B, 4, 4]
+            "fovx": output_fovxs,  # [B]
             "fovy": output_fovys, 
             "rays_o": output_rays_o,
             "rays_d": output_rays_d, 

@@ -72,6 +72,13 @@ accelerate launch --config-file accelerate_config.yaml train_mp3d_cylinder_doubl
     --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_pixel_512.py \
     --work-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_pixel_512
 
+### VIGOR
+
+python train_vigor_cylinder_double.py \
+    --py-config configs/OmniScene/omni_gs_160x320_VIGOR_cylinder_pixel.py \
+    --work-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_VIGOR_cylinder_double_pixel
+
+
 ### 360Loc
 
 python train_360Loc_cylinder_double_all.py \
