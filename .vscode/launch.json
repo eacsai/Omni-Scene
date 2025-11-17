@@ -54,14 +54,40 @@
             "console": "integratedTerminal",
         },
         {
-            "name": "Debug OmniScene Train MP3D_Panorama_Cylinder_Double_Volume",
+            "name": "Debug OmniScene Train MP3D_Panorama_Cylinder_Double_All_Uni",
             "type": "debugpy",
             "request": "launch",
             "program": "${file}",
             "args": [
                 // "--config-file", "accelerate_config.yaml",
-                "--py-config", "configs/OmniScene/omni_gs_160x320_mp3d_cylinder_volume.py",
-                "--work-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume_random",
+                "--py-config", "configs/OmniScene/omni_gs_160x320_mp3d_cylinder_all_unifuse.py",
+                "--work-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all_unifuse",
+                // "--resume-from", "path/to/checkpoints"
+            ],
+            "console": "integratedTerminal",
+        },
+        {
+            "name": "Debug OmniScene Train MP3D_Panorama_Cylinder_Double_Volume_Density",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "args": [
+                // "--config-file", "accelerate_config.yaml",
+                "--py-config", "configs/OmniScene/omni_gs_160x320_mp3d_cylinder_volume_density.py",
+                "--work-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume_density",
+                // "--resume-from", "path/to/checkpoints"
+            ],
+            "console": "integratedTerminal",
+        },
+        {
+            "name": "Debug OmniScene Train MP3D_Panorama_Cylinder_Double_Volume_UniFuse",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "args": [
+                // "--config-file", "accelerate_config.yaml",
+                "--py-config", "configs/OmniScene/omni_gs_160x320_mp3d_cylinder_volume_unifuse.py",
+                "--work-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume_unifuse",
                 // "--resume-from", "path/to/checkpoints"
             ],
             "console": "integratedTerminal",
@@ -318,7 +344,7 @@
                 // "--config-file", "accelerate_config.yaml",
                 "--py-config", "configs/OmniScene/omni_gs_160x320_VIGOR_cylinder_all.py",
                 "--output-dir", "/data/qiwei/nips25/workdirs/omni_gs_160x320_VIGOR_cylinder_double_all",
-                "--load-from", "checkpoint-27000"
+                "--load-from", "checkpoint-6000"
             ],
             "console": "integratedTerminal",
         },

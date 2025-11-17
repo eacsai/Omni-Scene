@@ -28,6 +28,7 @@ to_pil_image = transforms.ToPILImage()
 import matplotlib.cm as cm
 import cv2
 from sample_anchors import transform_points
+from torch_scatter import scatter_add, scatter_max
 
 def onlyDepth(depth, save_name):
     cmap = cm.Spectral
@@ -203,7 +204,58 @@ class OmniGaussianCylinderAll(BaseModule):
             [{'params': base_params}, {'params': backbone_layers.parameters(), 'lr': lr*0.1}],
             lr=lr, betas=(0.9, 0.999), weight_decay=0.01, eps=1e-8)
         return [opt]
-    
+
+    def voxelizaton_with_fusion(self, img_feat, pts3d, voxel_size=0.2, conf=None):
+        # img_feat: N, C
+        # pts3d: N, 3
+        N, C = img_feat.shape
+        pts3d_flatten = pts3d.view(-1, 3)
+
+        voxel_indices = (pts3d_flatten / voxel_size).round().int()  # [N, 3]
+        unique_voxels, inverse_indices, counts = torch.unique(
+            voxel_indices, dim=0, return_inverse=True, return_counts=True
+        )
+
+        # Flatten confidence scores and features
+        conf_flat = conf.flatten()  # [N]
+        anchor_feats_flat = img_feat.view(-1, C)  # [N, C]
+
+        # Compute softmax weights per voxel
+        conf_voxel_max, _ = scatter_max(conf_flat, inverse_indices, dim=0)
+        conf_exp = torch.exp(conf_flat - conf_voxel_max[inverse_indices])
+        voxel_weights = scatter_add(
+            conf_exp, inverse_indices, dim=0
+        )  # [num_unique_voxels]
+        weights = (conf_exp / (voxel_weights[inverse_indices] + 1e-6)).unsqueeze(
+            -1
+        )  # [N, 1]
+
+        # Compute weighted average of positions and features
+        weighted_pts = pts3d_flatten * weights  # [N, 3]
+        weighted_feats = anchor_feats_flat * weights  # [N, C] - 修复这里，移除错误的squeeze(1)
+
+        # Aggregate per voxel
+        voxel_pts = scatter_add(
+            weighted_pts, inverse_indices, dim=0
+        )  # [num_unique_voxels, 3]
+        voxel_feats = scatter_add(
+            weighted_feats, inverse_indices, dim=0
+        )  # [num_unique_voxels, C]
+
+        return voxel_pts, voxel_feats
+
+    def pad_tensor_list(self, tensor_list, pad_shape, value=0.0):
+        padded = []
+        for t in tensor_list:
+            pad_len = pad_shape[0] - t.shape[0]
+            if pad_len > 0:
+                padding = torch.full(
+                    (pad_len, *t.shape[1:]), value, device=t.device, dtype=t.dtype
+                )
+                t = torch.cat([t, padding], dim=0)
+            padded.append(t)
+        return torch.stack(padded)
+
     def forward(self, batch, split="train", iter=0, iter_end=100000):
         """Forward training function.
         """
@@ -282,6 +334,34 @@ class OmniGaussianCylinderAll(BaseModule):
 
         gaussians_all = torch.cat([gaussians_pixel, gaussians_volume], dim=1)
 
+        # ======================== fuse ======================== #
+        # pts_all = gaussians_all[..., :3]
+        # feats_all = gaussians_all[..., 3:]
+        # conf_all = gaussians_all[..., 6]
+        # neural_feats_list, neural_pts_list = [], []
+
+        # for b_i in range(bs):
+        #     neural_pts, neural_feats = self.voxelizaton_with_fusion(
+        #         feats_all[b_i],
+        #         pts_all[b_i],
+        #         conf=conf_all[b_i],
+        #         voxel_size=0.02
+        #     )
+        #     neural_feats_list.append(neural_feats)
+        #     neural_pts_list.append(neural_pts)
+
+        # max_voxels = max(f.shape[0] for f in neural_feats_list)
+        # neural_feats = self.pad_tensor_list(
+        #     neural_feats_list, (max_voxels,), value=-1e10
+        # )
+
+        # neural_pts = self.pad_tensor_list(
+        #     neural_pts_list, (max_voxels,), -1e4
+        # )  # -1 == invalid voxel
+
+        # gaussians_all = torch.cat([neural_pts, neural_feats], dim=-1)
+
+        # ======================== render ======================== #
         render_c2w = data_dict["output_c2ws"]
         render_fovxs = data_dict["output_fovxs"]
         render_fovys = data_dict["output_fovys"]
@@ -360,15 +440,15 @@ class OmniGaussianCylinderAll(BaseModule):
         # test_img = to_pil_image(mask_dptm[0])    
         # test_img.save('mask_dptm.png')
 
-        test_img = to_pil_image(render_pkg_fuse["image"][0,0].clip(min=0, max=1))    
+        test_img = to_pil_image(render_pkg_fuse["image"][0,1].clip(min=0, max=1))    
         test_img.save('render_fuse_mp3d_all.png')
-        test_img = to_pil_image(render_pkg_pixel["image"][0,0].clip(min=0, max=1))    
+        test_img = to_pil_image(render_pkg_pixel["image"][0,1].clip(min=0, max=1))    
         test_img.save('render_pixel_mp3d_all.png')
-        test_img = to_pil_image(render_pkg_volume["image"][0,0].clip(min=0, max=1))    
+        test_img = to_pil_image(render_pkg_volume["image"][0,1].clip(min=0, max=1))    
         test_img.save('render_volume_mp3d_all.png')
         test_img = to_pil_image(render_pkg_pixel_bev["image"][0].clip(min=0, max=1))
         test_img.save('render_bev_mp3d_all.png')
-        test_img = to_pil_image(rgb_gt[0,0].clip(min=0, max=1))    
+        test_img = to_pil_image(rgb_gt[0,1].clip(min=0, max=1))    
         test_img.save('render_gt_mp3d_all.png')
 
         # vis rgb points
@@ -459,9 +539,9 @@ class OmniGaussianCylinderAll(BaseModule):
             set_loss("depth_abs_vol", split, depth_abs_loss_vol, self.loss_args.weight_depth_abs_vol)        
         
         # ====================Volume loss ===================== #
-        if self.loss_args.weight_volume_loss > 0 and iter < iter_end:
-            volume_loss = (- render_pkg_volume["alpha"] * torch.log(render_pkg_volume["alpha"] + 1e-8)
-                           - (1 - render_pkg_volume["alpha"]) * torch.log(1 - render_pkg_volume["alpha"] + 1e-8)).mean()
+        if self.loss_args.weight_volume_loss > 0:
+            volume_loss = (- render_pkg_fuse["alpha"] * torch.log(render_pkg_fuse["alpha"] + 1e-8)
+                           - (1 - render_pkg_fuse["alpha"]) * torch.log(1 - render_pkg_fuse["alpha"] + 1e-8)).mean()
             loss = loss + self.loss_args.weight_volume_loss * volume_loss
             set_loss("volume", split, volume_loss, self.loss_args.weight_volume_loss)          
 
@@ -579,91 +659,6 @@ class OmniGaussianCylinderAll(BaseModule):
         gts = {"img": target_imgs, "depth": target_depths, "depth_m": target_depths_m}
 
         return preds, gts
-    
-    def forward_demo(self, batch):
-        data_dict = self.get_data(batch)
-        img = data_dict["imgs"]
-        bs = img.shape[0]
-        img_feats = self.extract_img_feat(img=img, status="test")
-
-        # pixel-gs prediction
-        gaussians_pixel, gaussians_feat = self.pixel_gs(
-                rearrange(img_feats[0], "b v c h w -> (b v) c h w"),
-                data_dict["depths"], data_dict["confs"], data_dict["pluckers"],
-                data_dict["rays_o"], data_dict["rays_d"])
-        
-        # volume-gs prediction
-        pc_range = self.dataset_params.pc_range
-        x_start, y_start, z_start, x_end, y_end, z_end = pc_range
-        gaussians_pixel_mask, gaussians_feat_mask = [], []
-        for b in range(bs):
-            mask_pixel_i = (gaussians_pixel[b, :, 0] >= x_start) & (gaussians_pixel[b, :, 0] <= x_end) & \
-                        (gaussians_pixel[b, :, 1] >= y_start) & (gaussians_pixel[b, :, 1] <= y_end) & \
-                        (gaussians_pixel[b, :, 2] >= z_start) & (gaussians_pixel[b, :, 2] <= z_end)
-            gaussians_pixel_mask_i = gaussians_pixel[b][mask_pixel_i]
-            gaussians_feat_mask_i = gaussians_feat[b][mask_pixel_i]
-            gaussians_pixel_mask.append(gaussians_pixel_mask_i)
-            gaussians_feat_mask.append(gaussians_feat_mask_i)
-        gaussians_volume = self.volume_gs(
-                [img_feats[0]],
-                gaussians_pixel_mask,
-                gaussians_feat_mask,
-                data_dict["img_metas"])
-        
-        gaussians_all = torch.cat([gaussians_pixel, gaussians_volume], dim=1)
-
-        bs = gaussians_all.shape[0]     
-        # forward 3 meters, return, and then rotate. backward 3 meters, return, and then rotate.
-        c2w_cf = data_dict["output_c2ws"][:, -6]
-        c2w_cf_forward = c2w_cf.clone()
-        c2w_cf_forward[..., 1, 3] = c2w_cf_forward[..., 1, 3] + 3
-        c2w_cfr = data_dict["output_c2ws"][:, -5]
-        c2w_cfl = data_dict["output_c2ws"][:, -4]
-        c2w_cb = data_dict["output_c2ws"][:, -3]
-        c2w_cb[..., 1, 3] = c2w_cb[..., 1, 3] + 1.5
-        c2w_cb_backward = c2w_cb.clone()
-        c2w_cb_backward[..., 1, 3] = c2w_cb_backward[..., 1, 3] - 3
-        c2w_cbl = data_dict["output_c2ws"][:, -2]
-        c2w_cbr = data_dict["output_c2ws"][:, -1]
-        # cf -> cfr -> cbr -> cb -> cbl -> cfl -> cf
-        num_frames_short = 60
-        num_frames_long = 120
-        num_frames_all = 60 * 4 + 120 * 6
-        t_short = torch.linspace(0, 1, num_frames_short, dtype=torch.float32, device=self.device)
-        t_long = torch.linspace(0, 1 - 1 / (num_frames_long + 1), num_frames_long, dtype=torch.float32, device=self.device)
-        # obtain camera trajectories for each clip
-        c2w_interp_forward0 = interpolate_extrinsics(c2w_cf, c2w_cf_forward, t_short)
-        c2w_interp_forward1 = interpolate_extrinsics(c2w_cf_forward, c2w_cf, t_short)
-        c2w_interp_0 = interpolate_extrinsics(c2w_cf, c2w_cfr, t_long)
-        c2w_interp_1 = interpolate_extrinsics(c2w_cfr, c2w_cbr, t_long)
-        c2w_interp_2 = interpolate_extrinsics(c2w_cbr, c2w_cb, t_long)
-        c2w_interp_backward0 = interpolate_extrinsics(c2w_cb, c2w_cb_backward, t_short)
-        c2w_interp_backward1 = interpolate_extrinsics(c2w_cb_backward, c2w_cb, t_short)
-        c2w_interp_3 = interpolate_extrinsics(c2w_cb, c2w_cbl, t_long)
-        c2w_interp_4 = interpolate_extrinsics(c2w_cbl, c2w_cfl, t_long)
-        c2w_interp_5 = interpolate_extrinsics(c2w_cfl, c2w_cf, t_long)
-        c2w_interp = torch.cat([c2w_interp_forward0, c2w_interp_forward1,
-                                c2w_interp_0, c2w_interp_1, c2w_interp_2,
-                                c2w_interp_backward0, c2w_interp_backward1,
-                                c2w_interp_3, c2w_interp_4, c2w_interp_5], dim=1)
-        fovxs_interp = data_dict["output_fovxs"][:, -6:-5].repeat(1, num_frames_all)
-        fovys_interp = data_dict["output_fovys"][:, -6:-5].repeat(1, num_frames_all)
-        
-        render_pkg_fuse = self.renderer.render(
-            gaussians=gaussians_all,
-            c2w=c2w_interp,
-            fovx=fovxs_interp,
-            fovy=fovys_interp,
-            rays_o=None,
-            rays_d=None
-        )
-
-        output_imgs = render_pkg_fuse["image"] # b v 3 h w
-        output_depths = render_pkg_fuse["depth"].squeeze(2) # b v h w
-
-        preds = {"img": output_imgs, "depth": output_depths}
-
-        return preds, data_dict["bin_token"]
 
     def save_val_results(self, batch_gt, render_pkg_fuse, render_pkg_pixel, render_pkg_volume,
                          gaussians_all, gaussians_pixel, gaussians_volume, save_dir):

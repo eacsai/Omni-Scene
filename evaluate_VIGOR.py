@@ -193,7 +193,7 @@ def main(args):
     my_model = model_builder.build(cfg.model).to(accelerator.device)
 
     # generate datasets
-    val_dataloader = load_VIGOR_data(dataset_config.batch_size_train, stage='test')
+    val_dataloader = load_VIGOR_data(dataset_config.batch_size_test, stage='test')
 
     my_model, val_dataloader = accelerator.prepare(
         my_model, val_dataloader

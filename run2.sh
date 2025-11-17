@@ -44,8 +44,20 @@ python train_mp3d_cylinder_double.py \
      --work-dir /home/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_pixel
 
 python train_mp3d_cylinder_double.py \
+     --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_volume_density.py \
+     --work-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume_density
+
+python train_mp3d_cylinder_double.py \
+     --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_volume_unifuse.py \
+     --work-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume_unifuse
+
+python train_mp3d_cylinder_double.py \
+     --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_all_unifuse.py \
+     --work-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all_unifuse
+
+python train_mp3d_cylinder_double.py \
      --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_volume.py \
-     --work-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume_depthanywhere
+     --work-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume
 
 python train_mp3d_cylinder_double.py \
      --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_pixel_unifuse.py \
@@ -53,7 +65,7 @@ python train_mp3d_cylinder_double.py \
 
 python train_mp3d_cylinder_double.py \
      --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_all.py \
-     --work-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all
+     --work-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all_fuse
 
 python train_360Loc_cylinder_double_all.py \
     --py-config "configs/OmniScene/omni_gs_160x320_360Loc_cylinder_all.py" \
@@ -74,12 +86,12 @@ python evaluate_mp3d_double.py \
 python evaluate_mp3d_double.py \
     --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_pixel.py \
     --output-dir /home/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_pixel \
-    --load-from "checkpoint-24000"
+    --load-from "checkpoint-36000"
 
 python evaluate_mp3d_double.py \
     --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_pixel_unifuse.py \
     --output-dir /home/qiwei/ICLR25/workdirs/omni_gs_160x320_mp3d_cylinder_double_pixel_unifuse \
-    --load-from "checkpoint-27000"
+    --load-from "checkpoint-24000"
 
 
 python evaluate_mp3d_double.py \
@@ -87,10 +99,21 @@ python evaluate_mp3d_double.py \
     --output-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume \
     --load-from "checkpoint-36000"         # 还没收敛，训练时间越长效果越好
 
+
 python evaluate_mp3d_double.py \
-    --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_volume.py \
-    --output-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume_depthanywhere \
-    --load-from "checkpoint-24000"
+    --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_volume_unifuse.py \
+    --output-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume_unifuse \
+    --load-from "checkpoint-36000"         # 还没收敛，训练时间越长效果越好
+
+python evaluate_mp3d_double.py \
+    --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_volume_density.py \
+    --output-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_volume_density \
+    --load-from "checkpoint-3000"         # 还没收敛，训练时间越长效果越好
+
+python evaluate_mp3d_double.py \
+    --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_all.py \
+    --output-dir /data/qiwei/nips25/workdirs/omni_gs_160x320_mp3d_cylinder_double_all_depthanywhere \
+    --load-from "checkpoint-27000"
 
 python evaluate_mp3d_double.py \
     --py-config configs/OmniScene/omni_gs_160x320_mp3d_cylinder_all.py \

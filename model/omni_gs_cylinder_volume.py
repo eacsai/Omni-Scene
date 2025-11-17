@@ -51,11 +51,12 @@ class OmniGaussianCylinderVolume(BaseModule):
                  dataset_params=None,
                  use_checkpoint=False,
                  point_cloud_range=None,
+                 name='',
                  **kwargs,
                  ):
 
         super().__init__()
-
+        self.name = name
         self.use_checkpoint = use_checkpoint
         if backbone:
             self.backbone = MODELS.build(backbone)
@@ -243,6 +244,7 @@ class OmniGaussianCylinderVolume(BaseModule):
             
             gaussians_pixel = gaussians["gaussians"]
             gaussians_feat = gaussians["features"]
+            gaussians_pixel_raw = gaussians["gaussians_raw"]
             # volume-pixel-gs prediction
             tmp_gaussians_pixel = repeat(gaussians_pixel[:,None,:,:], 'b vo n c -> b (vo v) n c', v=v).contiguous()
             tmp_gaussians_pixel = rearrange(tmp_gaussians_pixel, 'b v n c -> (b v) n c').contiguous()
@@ -280,7 +282,7 @@ class OmniGaussianCylinderVolume(BaseModule):
             data_dict["img_metas"]
         )
 
-        new_gaussian_points = transform_points(gaussians_volume[..., :3], rearrange(data_dict["c2ws"], "b v h w -> (b v) h w"))
+        new_gaussian_points = transform_points(gaussians_volume[..., :3], rearrange(data_dict["c2ws"], "b v h w -> (b v) h w")) # [B*v, N, 3]
         gaussians_volume = torch.cat([new_gaussian_points, gaussians_volume[..., 3:]], dim=-1)
         gaussians_volume = rearrange(gaussians_volume, '(b v) n c -> b (v n) c', v=v)
         
@@ -354,13 +356,13 @@ class OmniGaussianCylinderVolume(BaseModule):
         # test_img.save('mask_dptm.png')
 
         test_img = to_pil_image(render_pkg_volume["image"][0,0].clip(min=0, max=1))    
-        test_img.save('render_volume_mp3d_volume.png')
+        test_img.save(f'render_volume_mp3d_volume_{self.name}.png')
         test_img = to_pil_image(rgb_gt[0,0].clip(min=0, max=1))    
-        test_img.save('render_gt_mp3d_volume.png')
+        test_img.save(f'render_gt_mp3d_volume_{self.name}.png')
         test_img = to_pil_image(render_pkg_pixel["image"][0,0].clip(min=0, max=1))    
-        test_img.save('render_pixel_mp3d_volume.png')
+        test_img.save(f'render_pixel_mp3d_volume_{self.name}.png')
         test_img = to_pil_image(render_pkg_pixel_bev["image"][0].clip(min=0, max=1))
-        test_img.save('render_bev_mp3d_volume.png')
+        test_img.save(f'render_bev_mp3d_volume_{self.name}.png')
 
 
         # vis rgb points
@@ -416,12 +418,13 @@ class OmniGaussianCylinderVolume(BaseModule):
             depth_abs_loss_vol = depth_abs_loss_vol.mean()
             loss = loss + self.loss_args.weight_depth_abs_vol * depth_abs_loss_vol
             set_loss("depth_abs_vol", split, depth_abs_loss_vol, self.loss_args.weight_depth_abs_vol)        
+
         # ====================Volume loss ===================== #
         if self.loss_args.weight_volume_loss > 0:
             volume_loss = (- render_pkg_volume["alpha"] * torch.log(render_pkg_volume["alpha"] + 1e-8)
                            - (1 - render_pkg_volume["alpha"]) * torch.log(1 - render_pkg_volume["alpha"] + 1e-8)).mean()
             loss = loss + self.loss_args.weight_volume_loss * volume_loss
-            set_loss("volume", split, volume_loss, self.loss_args.weight_volume_loss)        
+            set_loss("volume", split, volume_loss, self.loss_args.weight_volume_loss)
 
         return loss, loss_terms, render_pkg_volume, render_pkg_volume, render_pkg_volume, gaussians_volume, gaussians_volume, gaussians_volume, data_dict
     

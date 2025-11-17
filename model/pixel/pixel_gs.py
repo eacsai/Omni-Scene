@@ -184,7 +184,7 @@ class PixelGaussian(BaseModule):
 
     def forward(self, img, img_feats, depths_in, confs_in, pluckers_in, origins_in, directions_in, patch_idx=0, status="train"):
         """Forward training function."""
-        bs, v, _, _, _ = img.shape
+        bs, v, _, img_h, img_w = img.shape
 
         images_fullres = rearrange(img, "b v c h w -> (b v) c h w")
         confs_in_fullres = rearrange(confs_in, "b v ... -> (b v) ...")
@@ -290,6 +290,7 @@ class PixelGaussian(BaseModule):
             gaussians_stage = {
                 "gaussians": gaussians_final,
                 "features": rearrange(raw_gaussians, "b v n c -> b (v n) c", b=bs, v=v).contiguous(),
+                "gaussians_raw": gaussians[..., 1:],
             }
             gaussians_all["stages"].append(gaussians_stage)
         
@@ -297,6 +298,7 @@ class PixelGaussian(BaseModule):
         gaussians_all['gaussians'] = torch.cat([g["gaussians"] for g in gaussians_all["stages"]], dim=1)
         gaussians_all['features'] = torch.cat([g["features"] for g in gaussians_all["stages"]], dim=1)
         
+        gaussians_all['gaussians_raw'] = torch.cat([g["gaussians_raw"] for g in gaussians_all["stages"]], dim=1)
         return gaussians_all
     
     def get_scale_multiplier(

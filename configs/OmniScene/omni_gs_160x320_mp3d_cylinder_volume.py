@@ -180,6 +180,7 @@ model = dict(
     use_checkpoint=use_checkpoint,
     point_cloud_range=point_cloud_range,
     with_pixel=True,
+    name='ori',
     volume_only=volume_only,
     backbone=dict(
         type='BackboneResnet',

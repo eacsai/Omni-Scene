@@ -169,7 +169,7 @@ class SatGrdDataset(Dataset):
             sat2grd_name = GrdInSat_f.readlines()
 
         targets_indexes = np.array(self.get_point(len(sat2grd_name), self.T_out))
-
+        # targets_indexes = np.array([0, 1, 2])  # 固定采样前三个视角
         draw_camera_pose = []
         grd_img_name = []
         depths = []
@@ -200,7 +200,7 @@ class SatGrdDataset(Dataset):
             # target_Ts_RT = self.create_transformation_matrix(t_sde[0], t_sde[1], t_sde[2], R_sde)
             
             # xinaghui code
-            target_Ts_R = self.euler_to_rotation_matrix(0, yaw, 0)
+            target_Ts_R = self.euler_to_rotation_matrix(0, -(yaw + 90), 0)
 
             # real_heading = np.deg2rad(yaw)
             # cos = np.cos(-real_heading)
