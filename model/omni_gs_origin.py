@@ -259,9 +259,9 @@ class OmniGaussianOriginal(BaseModule):
         img_feats = self.extract_img_feat(img=img)
 
         # pixel-gs prediction
-        gaussians_pixel, gaussians_feat, depth_pred = self.pixel_gs(
+        gaussians_pixel, gaussians_feat = self.pixel_gs(
                 rearrange(img_feats[0], "b v c h w -> (b v) c h w"),
-                data_dict["depths"], data_dict["confs"], data_dict["pluckers"],
+                data_dict["depths"].squeeze(2), data_dict["confs"].squeeze(2), data_dict["pluckers"],
                 data_dict["rays_o"], data_dict["rays_d"])
 
         # volume-gs prediction
@@ -480,15 +480,16 @@ class OmniGaussianOriginal(BaseModule):
 
         # pixel-gs prediction
         with self.benchmarker.time("pixel_gs"):
-            gaussians_pixel, gaussians_feat, depth_pred = self.pixel_gs(
-                    rearrange(img_feats[0], "b v c h w -> (b v) c h w"),
-                    data_dict["depths"], data_dict["confs"], data_dict["pluckers"],
-                    data_dict["rays_o"], data_dict["rays_d"], status='test')
+            gaussians_pixel, gaussians_feat = self.pixel_gs(
+                rearrange(img_feats[0], "b v c h w -> (b v) c h w"),
+                data_dict["depths"].squeeze(2), data_dict["confs"].squeeze(2), data_dict["pluckers"],
+                data_dict["rays_o"], data_dict["rays_d"], status='test')
 
         # volume-gs prediction
         pc_range = self.dataset_params.pc_range
         x_start, y_start, z_start, x_end, y_end, z_end = pc_range
-        gaussians_pixel_mask, gaussians_feat_mask = [], [], [], []
+        gaussians_pixel_mask, gaussians_feat_mask = [], []
+        # decare
         for b in range(bs):
             mask_pixel_i = (gaussians_pixel[b, :, 0] >= x_start) & (gaussians_pixel[b, :, 0] <= x_end) & \
                         (gaussians_pixel[b, :, 1] >= y_start) & (gaussians_pixel[b, :, 1] <= y_end) & \

@@ -63,7 +63,7 @@ class VolumeGaussianDecoderOriginal(BaseModule):
         self.register_buffer('gs_anchors', gs_anchors)
     
     @staticmethod
-    def get_reference_points(H, W, Z, pc_range, dim='3d', bs=1, device='cuda', dtype=torch.float):
+    def get_reference_points(H, W, Z, pc_range, dim='3d', bs=1, device=None, dtype=torch.float):
         """Get the reference points used in spatial cross-attn and self-attn.
         Args:
             H, W: spatial shape of tpv plane.
@@ -75,6 +75,8 @@ class VolumeGaussianDecoderOriginal(BaseModule):
             Tensor: reference points used in decoder, has \
                 shape (bs, num_keys, num_levels, 2).
         """
+        if device is None:
+            device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
         # reference points in 3D space
         zs = torch.linspace(0.5, Z - 0.5, Z, dtype=dtype,
@@ -92,7 +94,7 @@ class VolumeGaussianDecoderOriginal(BaseModule):
         return ref_3d
     
     @staticmethod
-    def get_panorama_reference_points(H, W, Z, pc_range, dim='3d', bs=1, device='cuda', dtype=torch.float):
+    def get_panorama_reference_points(H, W, Z, pc_range, dim='3d', bs=1, device=None, dtype=torch.float):
         """Get the reference points used in spatial cross-attn and self-attn.
         Args:
             H, W: spatial shape of tpv plane.
@@ -104,6 +106,8 @@ class VolumeGaussianDecoderOriginal(BaseModule):
             Tensor: reference points used in decoder, has \
                 shape (bs, num_keys, num_levels, 2).
         """
+        if device is None:
+            device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
         # reference points in 3D space
         rs = (pc_range[5] - pc_range[2]) * torch.linspace(0.5, Z - 0.5, Z, dtype=dtype,

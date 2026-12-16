@@ -8,7 +8,7 @@ import imageio
 from mmengine.model import BaseModule
 from mmengine.registry import MODELS
 import warnings
-from einops import rearrange, einsum
+from einops import rearrange, einsum, repeat
 from scipy.spatial.transform import Rotation as R
 from plyfile import PlyData, PlyElement
 from jaxtyping import Bool, Complex, Float, Inexact, Int, Integer, Num, Shaped, UInt
@@ -20,57 +20,147 @@ from .utils.benchmarker import Benchmarker
 from .utils.interpolation import interpolate_extrinsics
 
 from pano2cube import Equirec2Cube, Cube2Equirec
-from vis_feat import single_features_to_RGB, reduce_gaussian_features_to_rgb, save_point_cloud, point_features_to_rgb_colormap
+from vis_feat import single_features_to_RGB
 import torchvision.transforms as transforms
 to_pil_image = transforms.ToPILImage()
+
+
 import matplotlib.cm as cm
 import cv2
 
-def onlyDepth(depth, save_name):
-    cmap = cm.Spectral
-    depth = (depth - depth.min()) / (depth.max() - depth.min()) * 255.0
-    depth = depth.cpu().detach().numpy()
-    depth = depth.astype(np.uint8)
-    
-    c_depth = (cmap(depth)[:, :, :3] * 255)[:, :, ::-1].astype(np.uint8)
-    cv2.imwrite(save_name, c_depth)
+import torch
+import numpy as np
+import cv2
+# import matplotlib.cm as cm # 不再需要 colormap
+
+def transform_points(points, extrinsics):
+    """
+    使用相机外参矩阵变换一批点云。
+
+    参数:
+    points (torch.Tensor): 形状为 [B, N, 3] 的点云张量。
+    extrinsics (torch.Tensor): 形状为 [B, 4, 4] 的相机外参(w2c)矩阵。
+
+    返回:
+    torch.Tensor: 形状为 [B, N, 3] 的变换后的点云张量。
+    """
+    # 获取批次大小 B 和点的数量 N
+    B, N, _ = points.shape
+
+    # 1. 将3D点云转换为齐次坐标
+    # 创建一个形状为 [B, N, 1] 且值为1的张量
+    ones = torch.ones((B, N, 1), device=points.device, dtype=points.dtype)
+    # 沿着最后一个维度拼接，从 [B, N, 3] -> [B, N, 4]
+    homogeneous_points = torch.cat([points, ones], dim=-1)
+
+    # 2. 调整张量形状以进行批处理矩阵乘法
+    # 我们需要将每个4x4矩阵与其对应的N个4x1向量相乘。
+    # 为了高效地做到这一点，我们将点云张量转置为 [B, 4, N]
+    # 这样就可以使用批处理矩阵乘法了。
+    homogeneous_points_transposed = torch.transpose(homogeneous_points, 1, 2)
+
+    # 3. 执行批处理矩阵乘法
+    # [B, 4, 4] @ [B, 4, N] -> [B, 4, N]
+    transformed_points_transposed = torch.matmul(extrinsics, homogeneous_points_transposed)
+
+    # 4. 将结果转置回标准形状
+    # [B, 4, N] -> [B, N, 4]
+    transformed_points_homogeneous = torch.transpose(transformed_points_transposed, 1, 2)
+
+    # 5. 将齐次坐标转换回3D坐标
+    # 取出前三个分量 [x', y', z']
+    transformed_points_3d = transformed_points_homogeneous[..., :3]
+
+    # (可选) 处理w分量不为1的情况（通常在透视投影中出现，但在外参变换中w总是1）
+    # w = transformed_points_homogeneous[..., 3:]
+    # transformed_points_3d = transformed_points_homogeneous[..., :3] / w
+
+    return transformed_points_3d
+
+def onlyDepth(depth, save_name, invert=False):
+    """
+    将深度图保存为灰度（黑白）图像。
+
+    Args:
+        depth (torch.Tensor): 输入的深度张量 (例如, shape [H, W])。
+        save_name (str): 保存图像的文件名。
+        invert (bool): 是否反转灰度图。默认为 False (近黑远白)。
+                       设置为 True 则 近白远黑。
+    """
+    # 1. 确保张量在 CPU 上并分离计算图
+    depth = depth.cpu().detach()
+
+    # 2. 处理无效值并归一化到 [0, 1]
+    #    找到有效的深度值（非 NaN, 非 Inf）用于计算 min/max
+    valid_depth = depth[torch.isfinite(depth)]
+
+    if valid_depth.numel() == 0:
+        # 如果没有有效深度值，创建一个全黑或全白的图像
+        print(f"Warning: No finite depth values found for {save_name}. Saving black image.")
+        h, w = depth.shape[:2] # 尝试获取原始尺寸
+        grayscale_depth_uint8 = np.zeros((h, w), dtype=np.uint8)
+    else:
+        depth_min = valid_depth.min()
+        depth_max = valid_depth.max()
+
+        # 避免除以零（如果所有有效深度都相同）
+        if depth_max == depth_min:
+             # 可以选择全黑、全白或中间灰度
+             print(f"Warning: Constant depth value found for {save_name}. Saving mid-gray image.")
+             # 使用原始张量的值（可能是 Inf 或 NaN），将它们映射到一个固定值
+             # 为了安全，我们创建一个固定值的数组
+             grayscale_depth_uint8 = np.full(depth.shape, 128, dtype=np.uint8) # 中间灰度
+        else:
+            # 将有效范围归一化到 [0, 1]
+            # 将原始张量中的值限制在有效范围内，并将 NaN/Inf 替换掉（例如替换为最大深度）
+            # 这样可以确保所有值都参与归一化计算
+            depth_clamped = torch.clamp(depth, depth_min, depth_max)
+            depth_clamped[~torch.isfinite(depth)] = depth_max # 将无效值设为最远
+
+            depth_normalized = (depth_clamped - depth_min) / (depth_max - depth_min)
+
+            # 3. (可选) 反转灰度值
+            if invert:
+                # 近白远黑
+                depth_normalized = 1.0 - depth_normalized
+
+            # 4. 缩放到 [0, 255] 并转换为 uint8
+            depth_scaled = depth_normalized * 255.0
+            grayscale_depth_uint8 = depth_scaled.numpy().astype(np.uint8)
+
+    # 5. 保存灰度图像
+    cv2.imwrite(save_name, grayscale_depth_uint8)
+    # print(f"Grayscale depth map saved to {save_name}") # 可以取消注释以确认保存
 
 @MODELS.register_module()
-class OmniGaussianCylinderPixel360Loc(BaseModule):
+class OmniGaussianOriginal360Loc(BaseModule):
 
     def __init__(self,
                  backbone=None,
                  neck=None,
                  pixel_gs=None,
-                 near_volume_gs=None,
-                 far_volume_gs=None,
-                #  volume_gs=None,
+                 volume_gs=None,
                  camera_args=None,
                  loss_args=None,
                  dataset_params=None,
                  use_checkpoint=False,
-                 near_point_cloud_range=None,
-                 far_point_cloud_range=None,
+                 task=None,
                  **kwargs,
                  ):
 
         super().__init__()
 
+        assert pixel_gs is not None and volume_gs is not None
         self.use_checkpoint = use_checkpoint
         if backbone:
             self.backbone = MODELS.build(backbone)
         if neck:
             self.neck = MODELS.build(neck)
         self.pixel_gs = MODELS.build(pixel_gs)
-        self.near_volume_gs = MODELS.build(near_volume_gs)
-        self.far_volume_gs = MODELS.build(far_volume_gs)
-        # self.volume_gs = MODELS.build(volume_gs)
+        self.volume_gs = MODELS.build(volume_gs)
         self.dataset_params = dataset_params
         self.camera_args = camera_args
         self.loss_args = loss_args
-
-        self.near_point_cloud_range = near_point_cloud_range
-        self.far_point_cloud_range = far_point_cloud_range
 
         self.renderer = GaussianRenderer(self.device, **camera_args)
 
@@ -84,42 +174,59 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
         # record runtime
         self.benchmarker = Benchmarker()
 
-        self.E2C = Equirec2Cube(equ_h=160, equ_w=320, cube_length=self.camera_args['resolution'][0])
+        self.E2C = Equirec2Cube(equ_h=320, equ_w=640, cube_length=self.camera_args['resolution'][0])
         self.C2E = Cube2Equirec(cube_length=40, equ_h=80)
 
-    def extract_img_feat(self, img, depths_in, confs_in, pluckers, status="train"):
+    def extract_img_feat(self, img, status="train"):
         """Extract features of images."""
-        # B, N, C, H, W = img.size()
-        # img = img.view(B * N, C, H, W)
+        B, N, C, H, W = img.size()
+        img = img.view(B * N, C, H, W)
 
         if self.use_checkpoint and status != "test":
             img_feats = torch.utils.checkpoint.checkpoint(
-                            self.backbone, 
-                            img,
-                            depths_in,
-                            confs_in,
-                            pluckers, 
-                            use_reentrant=False)
+                            self.backbone, img, use_reentrant=False)
         else:
-            img_feats = self.backbone(img,depths_in,confs_in,pluckers)
-        # img_feats = self.neck(img_feats) # BV, C, H, W
-        # img_feats_reshaped = []
-        # for img_feat in img_feats:
-        #     _, C, H, W = img_feat.size()
-        #     # single_features_to_RGB(img_feat)
-        #     img_feats_reshaped.append(img_feat.view(B, N, C, H, W))
-        return img_feats
+            img_feats = self.backbone(img)
+        img_feats = self.neck(img_feats) # BV, C, H, W
+        img_feats_reshaped = []
+        for img_feat in img_feats:
+            _, C, H, W = img_feat.size()
+            # single_features_to_RGB(img_feat)
+            img_feats_reshaped.append(img_feat.view(B, N, C, H, W))
+        return img_feats_reshaped
+
+    def cube_extract_img_feat(self, img, status="train"):
+        # TODO: transform panorama to cubemap
+        cube_rgb = self.E2C(img.squeeze(1))
+        """Extract features of images."""
+        B, N, C, H, W = cube_rgb.size()
+        cube_rgb = cube_rgb.view(B * N, C, H, W)
+
+        if self.use_checkpoint and status != "test":
+            img_feats = torch.utils.checkpoint.checkpoint(
+                            self.backbone, cube_rgb, use_reentrant=False)
+        else:
+            img_feats = self.backbone(cube_rgb)
+        img_feats = self.neck(img_feats) # BV, C, H, W
+        img_feats_reshaped = []
+        for img_feat in img_feats:
+            _, C, H, W = img_feat.size()
+            # TODO: transform cubemap to panorama
+            panorama_feat = self.C2E(img_feat)
+            single_features_to_RGB(panorama_feat)
+            img_feats_reshaped.append(panorama_feat.unsqueeze(1))
+        return img_feats_reshaped
 
     @property
     def device(self):
         return next(self.parameters()).device
-    
+
     @property
     def dtype(self):
         return next(self.parameters()).dtype
 
     def plucker_embedder(
-        self, 
+        self,
         rays_o,
         rays_d
     ):
@@ -127,7 +234,7 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
         rays_d = rays_d.permute(0, 1, 4, 2, 3)
         plucker = torch.cat([torch.cross(rays_o, rays_d, dim=2), rays_d], dim=2)
         return plucker
-    
+
     def get_data(self, batch):
 
         # ================== batch data process ================== #
@@ -154,7 +261,33 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
         img_metas = []
         bs, v, c, h, w = batch["inputs"]["rgb"].shape
         for w2i in batch["inputs_vol"]["w2i"]:
-            img_metas.append({"lidar2img": w2i, "img_shape": [[h, w]] * v})
+            # 1. 動態獲取當前樣本的視圖數量 v
+            v = w2i.shape[0]
+            if v < 2: # 如果視圖少於2個，無法計算相對姿態，跳過或只用絕對姿態
+                img_metas.append({"lidar2img": w2i, "img_shape": [[h, w]] * v})
+                continue
+
+            # 2. 循環遍歷每一個視圖，將其輪流作為參考視圖 (reference camera)
+            for i in range(v):
+                # 複製一份原始姿態，以防修改原數據
+                w2i_relative = w2i.clone()
+
+                # 選取第 i 個視圖作為參考相機
+                ref_cam = w2i[i]
+
+                # 計算參考相機的逆矩陣，用於將世界坐標轉換到該相機的坐標系
+                ref_cam_inv = ref_cam.inverse()
+
+                # 3. 使用向量化操作，將所有視圖的姿態都轉換為相對於 ref_cam 的姿態
+                # 這裡的矩陣乘法 @ 會自動進行廣播 (broadcasting)
+                # w2i 的形狀是 [v, 4, 4], ref_cam_inv 的形狀是 [4, 4]
+                # PyTorch 會將 ref_cam_inv 與 w2i 中的每一個 4x4 矩陣相乘
+                w2i_relative = w2i @ ref_cam_inv
+
+                # 此時，w2i_relative[i] 將會是一個單位矩陣，因為它是 ref_cam @ ref_cam_inv
+
+                # 4. 將這一組增強後的相對姿態添加到 meta 列表中
+                img_metas.append({"lidar2img": w2i_relative, "img_shape": [[h, w]] * v})
         data_dict["img_metas"] = img_metas
         # for render and loss and eval
         data_dict["output_imgs"] = batch["outputs"]["rgb"].to(device_id, dtype=self.dtype)
@@ -173,47 +306,80 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
         data_dict["bin_token"] = 'test'
 
         return data_dict
-    
+
     def configure_optimizers(self, lr):
         backbone_layers = torch.nn.ModuleList([self.backbone])
         backbone_layers_params = list(map(id, backbone_layers.parameters()))
         base_params = list(filter(lambda p: id(p) not in backbone_layers_params, self.parameters()))
-        
+
         opt = torch.optim.AdamW(
             [{'params': base_params}, {'params': backbone_layers.parameters(), 'lr': lr*0.1}],
             lr=lr, betas=(0.9, 0.999), weight_decay=0.01, eps=1e-8)
         return [opt]
-    
+
     def forward(self, batch, split="train", iter=0, iter_end=100000):
         """Forward training function.
         """
         data_dict = self.get_data(batch)
         img = data_dict["imgs"]
-        # test_img = to_pil_image(img[0,0].clip(min=0, max=1))    
+        # test_img = to_pil_image(img[0,0].clip(min=0, max=1))
         # test_img.save('input_img.png')
 
-        bs, v, _, _, _ = img.shape
-        img_feats = self.extract_img_feat(img=img,
-                                          depths_in=data_dict["depths"], 
-                                          confs_in=data_dict["confs"], 
-                                          pluckers=data_dict["pluckers"]
-                                        )
+        bs,v,c,h,w = img.shape
+        img_feats = self.extract_img_feat(img=img)
 
         # pixel-gs prediction
-        gaussians_pixel, gaussians_feat, depth_pred = self.pixel_gs(
-                rearrange(img_feats, "b v c h w -> (b v) c h w"),
-                data_dict["depths"], data_dict["confs"], data_dict["pluckers"],
+        gaussians_pixel, gaussians_feat = self.pixel_gs(
+                rearrange(img_feats[0], "b v c h w -> (b v) c h w"),
+                data_dict["depths"].squeeze(2), data_dict["confs"].squeeze(2), data_dict["pluckers"],
                 data_dict["rays_o"], data_dict["rays_d"])
-        
+
+        # volume-pixel-gs prediction
+        tmp_gaussians_pixel = rearrange(gaussians_pixel, "b v hw c -> b (v hw) c").unsqueeze(1).repeat(1,v,1,1).contiguous()
+        tmp_gaussians_pixel = rearrange(tmp_gaussians_pixel, 'b v n c -> (b v) n c').contiguous()
+        tmp_gaussians_feat = rearrange(gaussians_feat, "b v hw c -> b (v hw) c").unsqueeze(1).repeat(1,v,1,1).contiguous()
+        volume_gaussians_feat = rearrange(tmp_gaussians_feat, 'b v n c -> (b v) n c').contiguous()
+        tmp_gaussians_points = transform_points(tmp_gaussians_pixel[..., :3], rearrange(torch.inverse(data_dict["c2ws"]), "b v h w -> (b v) h w"))
+        volume_gaussians_pixel = torch.cat([tmp_gaussians_points, tmp_gaussians_pixel[..., 3:]], dim=-1)
+
         gaussians_pixel = rearrange(gaussians_pixel, "b v hw c -> (b v) hw c")
-        gaussians_all = torch.cat([gaussians_pixel], dim=1)
+        gaussians_feat = rearrange(gaussians_feat, "b v hw c -> (b v) hw c")
+
+        # volume-gs prediction
+        pc_range = self.dataset_params.pc_range
+        x_start, y_start, z_start, x_end, y_end, z_end = pc_range
+        gaussians_pixel_mask, gaussians_feat_mask = [], []
+
+        # decare
+        for b in range(bs*v):
+            mask_pixel_i = (volume_gaussians_pixel[b, :, 0] >= x_start) & (volume_gaussians_pixel[b, :, 0] <= x_end) & \
+                        (volume_gaussians_pixel[b, :, 1] >= y_start) & (volume_gaussians_pixel[b, :, 1] <= y_end) & \
+                        (volume_gaussians_pixel[b, :, 2] >= z_start) & (volume_gaussians_pixel[b, :, 2] <= z_end)
+            gaussians_pixel_mask_i = volume_gaussians_pixel[b][mask_pixel_i]
+            gaussians_feat_mask_i = volume_gaussians_feat[b][mask_pixel_i]
+
+            gaussians_pixel_mask.append(gaussians_pixel_mask_i)
+            gaussians_feat_mask.append(gaussians_feat_mask_i)
+
+        with self.benchmarker.time("volume_gs"):
+            gaussians_volume = self.volume_gs(
+                [repeat(img_feats[0], "b vo c h w -> (b v) vo c h w", v=v)],
+                gaussians_pixel_mask,
+                gaussians_feat_mask,
+                data_dict["img_metas"],
+            )
+
+        new_gaussian_points = transform_points(gaussians_volume[..., :3], rearrange(data_dict["c2ws"], "b v h w -> (b v) h w"))
+        gaussians_volume = torch.cat([new_gaussian_points, gaussians_volume[..., 3:]], dim=-1)
+
+        gaussians_all = torch.cat([gaussians_pixel, gaussians_volume], dim=1)
 
         render_c2w = data_dict["output_c2ws"]
-        render_c2w = rearrange(render_c2w, "b v h w -> (b v) h w")[:,None, :, :]
+        render_c2w = repeat(render_c2w, "b vc h w -> (b v) vc h w", v=v)
         render_fovxs = data_dict["output_fovxs"]
-        render_fovxs = rearrange(render_fovxs, "b v -> (b v) 1")
+        render_fovxs = repeat(render_fovxs, "b vc -> (b v) vc", v=v)
         render_fovys = data_dict["output_fovys"]
-        render_fovys = rearrange(render_fovys, "b v -> (b v) 1")
+        render_fovys = repeat(render_fovys, "b vc -> (b v) vc", v=v)
 
         render_pkg_fuse = self.renderer.render(
             gaussians=gaussians_all,
@@ -224,19 +390,60 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
             rays_d=None
         )
 
-        render_pkg_fuse["image"] = rearrange(render_pkg_fuse["image"].squeeze(1), "(b v) c h w -> b v c h w", b=bs, v=v) # b v 3 h w
-        render_pkg_fuse["depth"] = rearrange(render_pkg_fuse["depth"].squeeze(1), "(b v) c h w -> b v c h w", b=bs, v=v) # b v h w
-
-        render_pkg_pixel_bev = self.renderer.render_orthographic(
-            gaussians=gaussians_all,
-            width=30,
-            height=30, #mp3d 15 vigor 35
-        )
         if split == "train" or split == "val":
-            render_pkg_pixel = render_pkg_fuse
-            render_pkg_volume = render_pkg_pixel
+            render_pkg_pixel = self.renderer.render(
+                gaussians=gaussians_pixel,
+                c2w=render_c2w,
+                fovx=render_fovxs,
+                fovy=render_fovys,
+                rays_o=None,
+                rays_d=None
+            )
+            render_pkg_volume = self.renderer.render(
+                gaussians=gaussians_volume,
+                c2w=render_c2w,
+                fovx=render_fovxs,
+                fovy=render_fovys,
+                rays_o=None,
+                rays_d=None
+            )
         else:
             render_pkg_pixel, render_pkg_volume = None, None
+
+        # fuse
+        tmp_pixel_img = rearrange(render_pkg_fuse["image"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 3 h w
+        tmp_pixel_depth = rearrange(render_pkg_fuse["depth"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 1 h w
+
+        target = repeat(data_dict["output_c2ws"][:, :, :3, 3], "b v d -> b v vc d", vc=data_dict["c2ws"].shape[1])
+        context = repeat(data_dict["c2ws"][:, :, :3, 3], "b vc d -> b v vc d", v=data_dict["output_c2ws"].shape[1])
+        dist = torch.norm(target - context, dim=-1)
+
+        eps = 1e-8
+        inv_dist = 1.0 / (dist + eps)
+        weights = inv_dist / inv_dist.sum(-1, keepdim=True)
+
+        # weights = 0.5 * torch.ones_like(weights)
+        tmp_pixel_img = tmp_pixel_img * weights[..., None, None, None]
+        render_pkg_fuse["image"] = tmp_pixel_img.sum(dim=2, keepdim=False) # b v 3 h w
+        tmp_pixel_depth = tmp_pixel_depth * weights[..., None, None, None]
+        render_pkg_fuse["depth"] = tmp_pixel_depth.sum(dim=2, keepdim=False) # b v 1 h w
+
+        # pixel
+        tmp_pixel_img = rearrange(render_pkg_pixel["image"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 3 h w
+        tmp_pixel_depth = rearrange(render_pkg_pixel["depth"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 1 h w
+
+        tmp_pixel_img = tmp_pixel_img * weights[..., None, None, None]
+        render_pkg_pixel["image"] = tmp_pixel_img.sum(dim=2, keepdim=False) # b v 3 h w
+        tmp_pixel_depth = tmp_pixel_depth * weights[..., None, None, None]
+        render_pkg_pixel["depth"] = tmp_pixel_depth.sum(dim=2, keepdim=False) # b v 1 h w
+        # volume
+        tmp_volume_img = rearrange(render_pkg_volume["image"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 3 h w
+        tmp_volume_depth = rearrange(render_pkg_volume["depth"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 1 h w
+
+        tmp_volume_img = tmp_volume_img * weights[..., None, None, None]
+        render_pkg_volume["image"] = tmp_volume_img.sum(dim=2, keepdim=False) # b v 3 h w
+        tmp_volume_depth = tmp_volume_depth * weights[..., None, None, None]
+        render_pkg_volume["depth"] = tmp_volume_depth.sum(dim=2, keepdim=False) # b v 1 h w
 
         # ======================== losses ======================== #
         loss = 0.0
@@ -245,58 +452,74 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
             loss_terms[f"{split}/loss_{key}"] = loss_value.item()
             loss_terms[f"{split}/loss_{key}_w"] = loss_value.item() * loss_weight
 
-        # =================== Data preparation =================== #        
+        # =================== Data preparation =================== #
         rgb_gt = data_dict["output_imgs"]
-        depth_m_gt = data_dict["output_depths_m"]
-        conf_m_gt = data_dict["output_confs_m"]
         # rgb_gt = self.E2C(rgb_gt)
         data_dict["rgb_gt"] = rgb_gt
+        depth_m_gt = data_dict["output_depths_m"]
+        conf_m_gt = data_dict["output_confs_m"]
         data_dict["depth_m_gt"] = depth_m_gt
         data_dict["conf_m_gt"] = conf_m_gt
         pc_range = self.dataset_params.pc_range
         x_start, y_start, z_start, x_end, y_end, z_end = pc_range
+        if self.loss_args.mask_dptm and self.loss_args.recon_loss_vol_type == "l2_mask_self":
+            depth_for_mask = render_pkg_pixel["depth"].squeeze(2).detach().unsqueeze(-1)
+            output_positions = data_dict["output_rays_o"] + data_dict["output_rays_d"] * depth_for_mask
+            mask_dptm = (output_positions[..., 0] >= x_start) & (output_positions[..., 0] <= x_end) & \
+                        (output_positions[..., 1] >= y_start) & (output_positions[..., 1] <= y_end) & \
+                        (output_positions[..., 2] >= z_start) & (output_positions[..., 2] <= z_end)
+            mask_dptm = mask_dptm & (depth_for_mask[..., 0] > 0.1)
+            mask_dptm = mask_dptm.float()
+        elif self.loss_args.mask_dptm and self.loss_args.recon_loss_vol_type == "l2_mask":
+            output_positions = data_dict["output_positions"]
+            mask_dptm = (output_positions[..., 0] >= x_start) & (output_positions[..., 0] <= x_end) & \
+                        (output_positions[..., 1] >= y_start) & (output_positions[..., 1] <= y_end) & \
+                        (output_positions[..., 2] >= z_start) & (output_positions[..., 2] <= z_end)
+            mask_dptm = mask_dptm.float()
 
-        output_positions = data_dict["output_positions"]
-        output_cylinder_r = torch.sqrt(output_positions[..., 0]**2 + output_positions[..., 2]**2 + 1e-5)
-        mask_dptm = (output_cylinder_r < x_end) & \
-                    (output_positions[..., 1] > z_start) & (output_positions[..., 1] < z_end)
-        
-        mask_dptm = mask_dptm.float()
         # mask_dptm = self.E2C(mask_dptm).squeeze(2)
         data_dict["mask_dptm"] = mask_dptm
 
-        test_img = to_pil_image(render_pkg_pixel["image"][0,0].clip(min=0, max=1))    
-        test_img.save('render_volume_mp3d_pixel.png')
-        test_img = to_pil_image(rgb_gt[0,0].clip(min=0, max=1))    
-        test_img.save('render_gt_mp3d_pixel.png')
-        test_img = to_pil_image(render_pkg_pixel_bev["image"][0].clip(min=0, max=1))
-        test_img.save('render_bev_mp3d_pixel.png')
-
-        # vis rgb points
-        # points_xyz = gaussians_pixel[..., :3][4].detach().cpu().numpy()
-        # points_rgb = gaussians_pixel[..., 3:6][4].detach().cpu().numpy()
-        # save_point_cloud(points_xyz, points_rgb, filename="point_cloud.ply")
+        test_img = to_pil_image(render_pkg_pixel["image"][0,0].clip(min=0, max=1))
+        test_img.save('render_pixel_360Loc.png')
+        test_img = to_pil_image(render_pkg_fuse["image"][0,0].clip(min=0, max=1))
+        test_img.save('render_fuse_360Loc.png')
+        test_img = to_pil_image(render_pkg_volume["image"][0,0].clip(min=0, max=1))
+        test_img.save('render_volume_360Loc.png')
+        test_img = to_pil_image(rgb_gt[0,0].clip(min=0, max=1))
+        test_img.save('render_gt_360Loc.png')
         # onlyDepth(render_pkg_volume["depth"][0,0,0], save_name='render_depth_mp3d_double.png')
+
         # ======================== RGB loss ======================== #
         if self.loss_args.weight_recon > 0:
             # RGB loss for omni-gs
             if self.loss_args.recon_loss_type == "l1":
-                rec_loss = torch.abs(rgb_gt - render_pkg_pixel["image"])
+                rec_loss = torch.abs(rgb_gt - render_pkg_fuse["image"])
             elif self.loss_args.recon_loss_type == "l2":
-                rec_loss = (rgb_gt - render_pkg_pixel["image"]) ** 2
+                rec_loss = (rgb_gt - render_pkg_fuse["image"]) ** 2
             loss = loss + (rec_loss.mean() * self.loss_args.weight_recon)
             set_loss("recon", split, rec_loss.mean(), self.loss_args.weight_recon)
+        if self.loss_args.weight_recon_vol > 0:
+            # RGB loss for volume-gs
+            if self.loss_args.recon_loss_vol_type == "l1":
+                rec_loss_vol = torch.abs(rgb_gt - render_pkg_volume["image"])
+            elif self.loss_args.recon_loss_vol_type == "l2":
+                rec_loss_vol = (rgb_gt - render_pkg_volume["image"]) ** 2
+            elif self.loss_args.recon_loss_vol_type == "l2_mask" or self.loss_args.recon_loss_vol_type == "l2_mask_self":
+                rec_loss_vol = (rgb_gt * mask_dptm.unsqueeze(2) - render_pkg_volume["image"] * mask_dptm.unsqueeze(2)) ** 2
+            loss = loss + (rec_loss_vol.mean() * self.loss_args.weight_recon_vol)
+            set_loss("recon_vol", split, rec_loss_vol.mean(), self.loss_args.weight_recon_vol)
 
         # ==================== Perceptual loss ===================== #
         if self.loss_args.weight_perceptual > 0:
             # Perceptual loss for omni-gs
             ## resize images to smaller size to save memory
             p_inp_pred = maybe_resize(
-                render_pkg_pixel["image"].reshape(-1, 3, self.camera_args.resolution[0], self.camera_args.resolution[1]),
+                render_pkg_fuse["image"].reshape(-1, 3, self.camera_args.resolution[0], self.camera_args.resolution[1]),
                 tgt_reso=self.loss_args.perceptual_resolution
             )
             p_inp_gt = maybe_resize(
-                rgb_gt.reshape(-1, 3, self.camera_args.resolution[0], self.camera_args.resolution[1]), 
+                rgb_gt.reshape(-1, 3, self.camera_args.resolution[0], self.camera_args.resolution[1]),
                 tgt_reso=self.loss_args.perceptual_resolution
             )
             p_loss = self.perceptual_loss(p_inp_pred, p_inp_gt)
@@ -304,21 +527,50 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
             p_loss = p_loss.mean()
             loss = loss + (p_loss * self.loss_args.weight_perceptual)
             set_loss("perceptual", split, p_loss, self.loss_args.weight_perceptual)
+        if self.loss_args.weight_perceptual_vol > 0:
+            # Perceptual loss for volume-gs
+            p_inp_pred_vol = maybe_resize(
+                render_pkg_volume["image"].reshape(-1, 3, self.camera_args.resolution[0], self.camera_args.resolution[1]),
+                tgt_reso=self.loss_args.perceptual_resolution
+            )
+            p_inp_gt = maybe_resize(
+                rgb_gt.reshape(-1, 3, self.camera_args.resolution[0], self.camera_args.resolution[1]),
+                tgt_reso=self.loss_args.perceptual_resolution
+            )
+            p_inp_mask_vol = maybe_resize(
+                mask_dptm.reshape(-1, 1, self.camera_args.resolution[0], self.camera_args.resolution[1]),
+                tgt_reso=self.loss_args.perceptual_resolution
+            )
+            p_loss_vol = self.perceptual_loss(p_inp_pred_vol * p_inp_mask_vol, p_inp_gt * p_inp_mask_vol)
+            p_loss_vol = rearrange(p_loss_vol, "(b v) c h w -> b v c h w", b=bs)
+            p_loss_vol = p_loss_vol.mean()
+            loss = loss + (p_loss_vol * self.loss_args.weight_perceptual_vol)
+            set_loss("perceptual_vol", split, p_loss_vol, self.loss_args.weight_perceptual_vol)
 
         # ==================== Depth loss ===================== #
         ## Depth loss for omni-gs. For regularization use.
-        # depth_m_gt = self.E2C(depth_m_gt.squeeze(2)).squeeze(2)
-        # conf_m_gt = self.E2C(conf_m_gt.squeeze(2)).squeeze(2)
+        # depth_m_gt = self.E2C(depth_m_gt).squeeze(2)
+        # conf_m_gt = self.E2C(conf_m_gt).squeeze(2)
         if self.loss_args.weight_depth_abs > 0:
-            depth_abs_loss = torch.abs(render_pkg_pixel["depth"] - depth_m_gt)
+            depth_abs_loss = torch.abs(render_pkg_fuse["depth"] - depth_m_gt)
             depth_abs_loss = depth_abs_loss * conf_m_gt
-            valid_mask = (render_pkg_pixel["depth"] > 0)
-            depth_abs_loss = depth_abs_loss[valid_mask].mean()
+            depth_abs_loss = depth_abs_loss.mean()
             loss = loss + self.loss_args.weight_depth_abs * depth_abs_loss
-            set_loss("depth_abs", split, depth_abs_loss, self.loss_args.weight_depth_abs)    
-      
-        return loss, loss_terms, render_pkg_pixel, render_pkg_pixel, render_pkg_pixel, gaussians_all, gaussians_all, gaussians_all, data_dict
-    
+            set_loss("depth_abs", split, depth_abs_loss, self.loss_args.weight_depth_abs)
+        ## Depth loss for volume-gs
+        if self.loss_args.weight_depth_abs_vol > 0:
+            if self.loss_args.depth_abs_loss_vol_type == "mask":
+                depth_abs_loss_vol = torch.abs(render_pkg_volume["depth"] * mask_dptm.unsqueeze(2) - depth_m_gt * mask_dptm.unsqueeze(2))
+                depth_abs_loss_vol = depth_abs_loss_vol * conf_m_gt
+            elif self.loss_args.depth_abs_loss_vol_type == "mask_self":
+                depth_m_gt_pseudo = render_pkg_pixel["depth"].detach()
+                depth_abs_loss_vol = torch.abs(render_pkg_volume["depth"] * mask_dptm.unsqueeze(2) - depth_m_gt_pseudo * mask_dptm.unsqueeze(2))
+            depth_abs_loss_vol = depth_abs_loss_vol.mean()
+            loss = loss + self.loss_args.weight_depth_abs_vol * depth_abs_loss_vol
+            set_loss("depth_abs_vol", split, depth_abs_loss_vol, self.loss_args.weight_depth_abs_vol)
+
+        return loss, loss_terms, render_pkg_fuse, render_pkg_pixel, render_pkg_volume, gaussians_all, gaussians_pixel, gaussians_volume, data_dict
+
     def validation_step(self, batch, val_result_savedir):
         (loss_val, loss_term_val, render_pkg_fuse,
          render_pkg_pixel, render_pkg_volume, gaussians_all,
@@ -327,38 +579,66 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
         self.save_val_results(batch_data, render_pkg_fuse, render_pkg_pixel, render_pkg_volume,
                                 gaussians_all, gaussians_pixel, gaussians_volume, val_result_savedir)
         return loss_term_val
-    
+
     def forward_test(self, batch):
         data_dict = self.get_data(batch)
         img = data_dict["imgs"]
-        bs, v, _ , _, _ = img.shape
-        img_feats = self.extract_img_feat(img=img,
-                                          depths_in=data_dict["depths"], 
-                                          confs_in=data_dict["confs"], 
-                                          pluckers=data_dict["pluckers"]
-                                        )
+        bs,v,c,h,w = img.shape
+        img_feats = self.extract_img_feat(img=img, status="test")
 
         # pixel-gs prediction
-        gaussians_pixel, gaussians_feat, depth_pred = self.pixel_gs(
-                rearrange(img_feats, "b v c h w -> (b v) c h w"),
-                data_dict["depths"], data_dict["confs"], data_dict["pluckers"],
-                data_dict["rays_o"], data_dict["rays_d"], status='test')
-
-        # vis feature points
-        # points_xyz = gaussians_pixel[..., :3][0].detach().cpu().numpy()
-        # points_rgb = point_features_to_rgb_colormap(gaussians_feat, cmap_name='rainbow')[0]
-        # save_point_cloud(points_xyz, points_rgb, filename="point_cloud.ply")
+        with self.benchmarker.time("pixel_gs"):
+            gaussians_pixel, gaussians_feat = self.pixel_gs(
+                    rearrange(img_feats[0], "b v c h w -> (b v) c h w"),
+                    data_dict["depths"].squeeze(2), data_dict["confs"].squeeze(2), data_dict["pluckers"],
+                    data_dict["rays_o"], data_dict["rays_d"], status="test")
+        # volume-pixel-gs prediction
+        tmp_gaussians_pixel = rearrange(gaussians_pixel, "b v hw c -> b (v hw) c").unsqueeze(1).repeat(1,v,1,1).contiguous()
+        tmp_gaussians_pixel = rearrange(tmp_gaussians_pixel, 'b v n c -> (b v) n c').contiguous()
+        tmp_gaussians_feat = rearrange(gaussians_feat, "b v hw c -> b (v hw) c").unsqueeze(1).repeat(1,v,1,1).contiguous()
+        volume_gaussians_feat = rearrange(tmp_gaussians_feat, 'b v n c -> (b v) n c').contiguous()
+        tmp_gaussians_points = transform_points(tmp_gaussians_pixel[..., :3], rearrange(torch.inverse(data_dict["c2ws"]), "b v h w -> (b v) h w"))
+        volume_gaussians_pixel = torch.cat([tmp_gaussians_points, tmp_gaussians_pixel[..., 3:]], dim=-1)
 
         gaussians_pixel = rearrange(gaussians_pixel, "b v hw c -> (b v) hw c")
-        gaussians_all = torch.cat([gaussians_pixel], dim=1)
-        
+        gaussians_feat = rearrange(gaussians_feat, "b v hw c -> (b v) hw c")
+
+        # volume-gs prediction
+        pc_range = self.dataset_params.pc_range
+        x_start, y_start, z_start, x_end, y_end, z_end = pc_range
+        gaussians_pixel_mask, gaussians_feat_mask = [], []
+
+        # decare
+        for b in range(bs*v):
+            mask_pixel_i = (volume_gaussians_pixel[b, :, 0] >= x_start) & (volume_gaussians_pixel[b, :, 0] <= x_end) & \
+                        (volume_gaussians_pixel[b, :, 1] >= y_start) & (volume_gaussians_pixel[b, :, 1] <= y_end) & \
+                        (volume_gaussians_pixel[b, :, 2] >= z_start) & (volume_gaussians_pixel[b, :, 2] <= z_end)
+            gaussians_pixel_mask_i = volume_gaussians_pixel[b][mask_pixel_i]
+            gaussians_feat_mask_i = volume_gaussians_feat[b][mask_pixel_i]
+
+            gaussians_pixel_mask.append(gaussians_pixel_mask_i)
+            gaussians_feat_mask.append(gaussians_feat_mask_i)
+
+        with self.benchmarker.time("volume_gs"):
+            gaussians_volume = self.volume_gs(
+                [repeat(img_feats[0], "b vo c h w -> (b v) vo c h w", v=v)],
+                gaussians_pixel_mask,
+                gaussians_feat_mask,
+                data_dict["img_metas"],
+                status="test",
+            )
+
+        new_gaussian_points = transform_points(gaussians_volume[..., :3], rearrange(data_dict["c2ws"], "b v h w -> (b v) h w"))
+        gaussians_volume = torch.cat([new_gaussian_points, gaussians_volume[..., 3:]], dim=-1)
+
+        gaussians_all = torch.cat([gaussians_pixel, gaussians_volume], dim=1)
         render_c2w = data_dict["output_c2ws"]
-        render_c2w = rearrange(render_c2w, "b v h w -> (b v) h w")[:,None, :, :]
+        render_c2w = repeat(render_c2w, "b vc h w -> (b v) vc h w", v=v)
         render_fovxs = data_dict["output_fovxs"]
-        render_fovxs = rearrange(render_fovxs, "b v -> (b v) 1")
+        render_fovxs = repeat(render_fovxs, "b vc -> (b v) vc", v=v)
         render_fovys = data_dict["output_fovys"]
-        render_fovys = rearrange(render_fovys, "b v -> (b v) 1")
-        
+        render_fovys = repeat(render_fovys, "b vc -> (b v) vc", v=v)
+
         with self.benchmarker.time("render", num_calls=render_c2w.shape[1]):
             render_pkg_fuse = self.renderer.render(
                 gaussians=gaussians_all,
@@ -369,18 +649,36 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
                 rays_d=None
             )
 
-        output_imgs = rearrange(render_pkg_fuse["image"].squeeze(1), "(b v) c h w -> b v c h w", b=bs, v=v) # b v 3 h w
-        output_depths = rearrange(render_pkg_fuse["depth"][:,0,0,:,:], "(b v) h w -> b v h w", b=bs, v=v) # b v h w
+        # fuse
+        tmp_pixel_img = rearrange(render_pkg_fuse["image"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 3 h w
+        tmp_pixel_depth = rearrange(render_pkg_fuse["depth"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 1 h w
+
+        target = repeat(data_dict["output_c2ws"][:, :, :3, 3], "b v d -> b v vc d", vc=data_dict["c2ws"].shape[1])
+        context = repeat(data_dict["c2ws"][:, :, :3, 3], "b vc d -> b v vc d", v=data_dict["output_c2ws"].shape[1])
+        dist = torch.norm(target - context, dim=-1)
+
+        eps = 1e-8
+        inv_dist = 1.0 / (dist + eps)
+        weights = inv_dist / inv_dist.sum(-1, keepdim=True)
+
+        # weights = 0.5 * torch.ones_like(weights)
+        tmp_pixel_img = tmp_pixel_img * weights[..., None, None, None]
+        render_pkg_fuse["image"] = tmp_pixel_img.sum(dim=2, keepdim=False) # b v 3 h w
+        tmp_pixel_depth = tmp_pixel_depth * weights[..., None, None, None]
+        render_pkg_fuse["depth"] = tmp_pixel_depth.sum(dim=2, keepdim=False) # b v 1 h w
+
+        output_imgs = render_pkg_fuse["image"] # b v 3 h w
+        output_depths = render_pkg_fuse["depth"].squeeze(2) # b v h w
 
         target_imgs = data_dict["output_imgs"] # b v 3 h w
-        target_depths = data_dict["output_depths"]# b v 1 h w
-        target_depths_m = data_dict["output_depths_m"] # b 1 v h w
+        target_depths = data_dict["output_depths"] # b v h w
+        target_depths_m = data_dict["output_depths_m"] # b v h w
 
         preds = {"img": output_imgs, "depth": output_depths, "gaussian": gaussians_all}
         gts = {"img": target_imgs, "depth": target_depths, "depth_m": target_depths_m}
 
         return preds, gts
-    
+
     def forward_demo(self, batch):
         data_dict = self.get_data(batch)
         img = data_dict["imgs"]
@@ -392,7 +690,7 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
                 rearrange(img_feats[0], "b v c h w -> (b v) c h w"),
                 data_dict["depths"], data_dict["confs"], data_dict["pluckers"],
                 data_dict["rays_o"], data_dict["rays_d"])
-        
+
         # volume-gs prediction
         pc_range = self.dataset_params.pc_range
         x_start, y_start, z_start, x_end, y_end, z_end = pc_range
@@ -410,10 +708,10 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
                 gaussians_pixel_mask,
                 gaussians_feat_mask,
                 data_dict["img_metas"])
-        
+
         gaussians_all = torch.cat([gaussians_pixel, gaussians_volume], dim=1)
 
-        bs = gaussians_all.shape[0]     
+        bs = gaussians_all.shape[0]
         # forward 3 meters, return, and then rotate. backward 3 meters, return, and then rotate.
         c2w_cf = data_dict["output_c2ws"][:, -6]
         c2w_cf_forward = c2w_cf.clone()
@@ -449,7 +747,7 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
                                 c2w_interp_3, c2w_interp_4, c2w_interp_5], dim=1)
         fovxs_interp = data_dict["output_fovxs"][:, -6:-5].repeat(1, num_frames_all)
         fovys_interp = data_dict["output_fovys"][:, -6:-5].repeat(1, num_frames_all)
-        
+
         render_pkg_fuse = self.renderer.render(
             gaussians=gaussians_all,
             c2w=c2w_interp,
@@ -482,7 +780,7 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
         mask_dptm = batch_gt["mask_dptm"].unsqueeze(2).repeat(1, 1, 3, 1, 1).cpu()
 
         def save_vis(prefix, i, save_dir, n_rand_view, render_pkg, gaussians, rgbs_gt, depths_m_gt, mask_dptm, renderer):
-            
+
             sample_save_dir = "/".join(save_dir.split('/')[:-1])
             os.makedirs(sample_save_dir, exist_ok=True)
 
@@ -511,14 +809,14 @@ class OmniGaussianCylinderPixel360Loc(BaseModule):
             #                                     gaussians[i:i+1, :, 7:11],
             #                                     gaussians[i:i+1, :, 3:6]], dim=-1)
             #     renderer.save_ply(gaussians_reformat, gs_save_path)
-            
+
         for i in range(batch_size):
             save_vis("omni", i, save_dir, n_rand_view, render_pkg_fuse, gaussians_all, rgbs_gt, depths_m_gt, mask_dptm, self.renderer)
-        
+
         if render_pkg_pixel is not None:
             for i in range(batch_size):
                 save_vis("pixel", i, save_dir, n_rand_view, render_pkg_pixel, None, rgbs_gt, depths_m_gt, mask_dptm, self.renderer)
-        
+
         if render_pkg_volume is not None:
             for i in range(batch_size):
                 save_vis("volume", i, save_dir, n_rand_view, render_pkg_volume, None, rgbs_gt, depths_m_gt, mask_dptm, self.renderer)

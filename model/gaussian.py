@@ -152,12 +152,13 @@ class GaussianRenderer:
         self.resolution = resolution
         self.znear = znear
         self.zfar = zfar
-        self.bg_color = torch.tensor([0, 0, 0], dtype=torch.float32, device="cuda")
+        init_device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.bg_color = torch.tensor([0, 0, 0], dtype=torch.float32, device=init_device)
 
         self.normal_module = Depth2Normal().to(device)
 
         self.setup_functions()
-        self.C2E = Cube2Equirec(cube_length=80, equ_h=160)
+        self.C2E = Cube2Equirec(cube_length=80, equ_h=160, device=init_device)
 
     def setup_functions(self):
         def build_covariance_from_scaling_rotation(scaling, scaling_modifier, rotation):
@@ -231,7 +232,7 @@ class GaussianRenderer:
                         image_width=self.resolution[1],
                         tanfovx=tan_half_fovx,
                         tanfovy=tan_half_fovy,
-                        bg=self.bg_color if bg_color is None else bg_color,
+                        bg=self.bg_color.to(device) if bg_color is None else bg_color,
                         scale_modifier=scale_modifier,
                         viewmatrix=w2c,
                         projmatrix=proj,
@@ -247,7 +248,7 @@ class GaussianRenderer:
                         image_width=self.resolution[1],
                         tanfovx=tan_half_fovx,
                         tanfovy=tan_half_fovy,
-                        bg=self.bg_color if bg_color is None else bg_color,
+                        bg=self.bg_color.to(device) if bg_color is None else bg_color,
                         scale_modifier=1.0,
                         viewmatrix=w2c,
                         projmatrix=proj,

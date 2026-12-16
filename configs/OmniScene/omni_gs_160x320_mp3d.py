@@ -4,7 +4,7 @@ _base_ = [
 ]
 
 exp_name = "omni_gs_160x320_mp3d"
-output_dir = "/data/qiwei/nips25/workdirs"
+output_dir = "workdirs"
 
 lr = 1e-4
 grad_max_norm = 1.0
@@ -46,7 +46,7 @@ dataset_params = dict(
     num_workers_test=32
 )
 
-num_cams = 1
+num_cams = 2
 near = 0.1
 far = 15.0
 camera_args = dict(
@@ -57,7 +57,7 @@ camera_args = dict(
 
 eval_args = dict(
     save_vis=True,
-    save_ply=True
+    save_ply=False
 )
 
 loss_args = dict(
@@ -185,7 +185,7 @@ model = dict(
         add_extra_convs='on_input',
         num_outs=4),
     pixel_gs=dict(
-        type="PixelGaussian",
+        type="PixelGaussianOri",
         use_checkpoint=use_checkpoint,
         down_block=dict(
             type='MVDownsample2D',

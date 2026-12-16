@@ -11,7 +11,7 @@ to_pil_image = transforms.ToPILImage()
 
 # Based on https://github.com/sunset1995/py360convert
 class Equirec2Cube(nn.Module):
-    def __init__(self, equ_h: int, equ_w: int, cube_length: int, FOV: float = 90.0, device = 'cuda'):
+    def __init__(self, equ_h: int, equ_w: int, cube_length: int, FOV: float = 90.0, device=None):
         """
         Initialize the equirectangular to cubemap converter.
         Args:
@@ -24,7 +24,7 @@ class Equirec2Cube(nn.Module):
         self.equ_w = equ_w
         self.cube_length = cube_length
         self.FOV = FOV
-        self.device = device
+        self.device = device if device is not None else ('cuda' if torch.cuda.is_available() else 'cpu')
         # Pre-compute the normalized sampling grid for each of the 6 cube faces.
         # We will store a grid of shape (6, face_w, face_w, 2) with values in [-1,1].
         # (We don't assign device here; we'll move it to the input's device in forward.)
@@ -145,9 +145,9 @@ class Equirec2Cube(nn.Module):
             return cubemap_img
 
 class Cube2Equirec(nn.Module):
-    def __init__(self, cube_length, equ_h, device='cuda'):
+    def __init__(self, cube_length, equ_h, device=None):
         super().__init__()
-        self.device = device
+        self.device = device if device is not None else ('cuda' if torch.cuda.is_available() else 'cpu')
 
         self.cube_length = cube_length
         self.equ_h = equ_h
@@ -246,7 +246,7 @@ class Cube2Equirec(nn.Module):
 
 
 if __name__ == '__main__':
-    path = '/home/qiwei/program/Omni-Scene/vigor1.jpg'
+    path = 'sample.jpg'
     height = 512
     width = 1024
     cube_length = 256
