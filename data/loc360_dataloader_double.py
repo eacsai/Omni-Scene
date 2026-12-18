@@ -1,5 +1,6 @@
 from functools import cached_property
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -65,7 +66,15 @@ def one_sample(scene, extrinsics, stage="train", i=0):
     )
 
 
-def two_sample(scene, extrinsics, times_per_scene, stage="train", i=0, novel_only: bool = False):
+def two_sample(
+    scene,
+    extrinsics,
+    times_per_scene,
+    stage="train",
+    i=0,
+    novel_only: bool = False,
+    generator=None,
+):
     num_views, _, _ = extrinsics.shape
     min_gap = max_gap = 3
     max_gap = min(num_views - 1, min_gap)
@@ -75,9 +84,10 @@ def two_sample(scene, extrinsics, times_per_scene, stage="train", i=0, novel_onl
         max_gap + 1,
         size=tuple(),
         device='cpu',
+        generator=generator,
     ).item()
 
-    if stage == "val":
+    if stage in ("val", "test"):
         index_context_left = (num_views - context_gap - 1) * i / max((times_per_scene - 1), 1)
         index_context_left = int(index_context_left)
     else:
@@ -85,6 +95,7 @@ def two_sample(scene, extrinsics, times_per_scene, stage="train", i=0, novel_onl
             num_views - context_gap,
             size=tuple(),
             device='cpu',
+            generator=generator,
         ).item()
     index_context_right = index_context_left + context_gap
 
@@ -156,6 +167,11 @@ class Dataset360Loc(IterableDataset):
         data_root=None,
         novel_only: bool = False,
         times_per_scene=None,
+        height: int = pano_height,
+        width: int = pano_width,
+        rank: int = 0,
+        world_size: int = 1,
+        seed: int = 1111,
     ) -> None:
         super().__init__()
         self.stage = stage
@@ -163,8 +179,16 @@ class Dataset360Loc(IterableDataset):
         self.to_tensor = tf.ToTensor()
         self.near = 0.45
         self.far = 50
-        self.width = pano_width
-        self.height = pano_height
+        self.width = int(width)
+        self.height = int(height)
+        self.world_size = max(1, int(world_size))
+        self.rank = int(rank)
+        if not (0 <= self.rank < self.world_size):
+            raise ValueError(
+                f"rank must satisfy 0 <= rank < world_size, got rank={self.rank}, world_size={self.world_size}"
+            )
+        self.seed = int(seed)
+        self.epoch = 0
         self._warned_missing_depth = set()
 
         if stage == "train":
@@ -204,6 +228,8 @@ class Dataset360Loc(IterableDataset):
         self.direction = get_panorama_ray_directions(self.height, self.width)
 
     def _warn_missing_once(self, kind: str, sample_path: str) -> None:
+        if self.stage == "train" and kind.startswith("depthanywhere"):
+            return
         if kind not in self._warned_missing_depth:
             self._warned_missing_depth.add(kind)
             warnings.warn(
@@ -215,9 +241,59 @@ class Dataset360Loc(IterableDataset):
                 stacklevel=3,
             )
 
-    def shuffle(self, lst: list) -> list:
-        indices = torch.randperm(len(lst))
+    def set_epoch(self, epoch: int) -> None:
+        """Set epoch index for deterministic per-epoch sequence shuffling across DDP ranks."""
+        self.epoch = int(epoch)
+
+    def shuffle(self, lst: list, generator=None) -> list:
+        indices = torch.randperm(len(lst), generator=generator)
         return [lst[x] for x in indices]
+
+    def _samples_per_rank(self) -> int:
+        if self.times_per_scene <= 0:
+            return 0
+        total = len(self.data) * self.times_per_scene
+        if self.stage != "train" or self.world_size <= 1:
+            return total
+        max_seqs_per_rank = math.ceil(len(self.data) / self.world_size)
+        return max(max_seqs_per_rank, math.ceil(total / self.world_size))
+
+    def _get_rank_schedule(self):
+        """Return list of (scene_idx, example_path, num_samples) assigned to this rank for self.epoch."""
+        indexed_data = list(enumerate(self.data))
+        if self.times_per_scene <= 0:
+            return []
+        if self.stage != "train":
+            return [(scene_idx, path, self.times_per_scene) for scene_idx, path in indexed_data]
+
+        gen = torch.Generator()
+        gen.manual_seed(self.seed + self.epoch * 10007)
+        shuffled = self.shuffle(indexed_data, generator=gen)
+
+        if self.world_size == 1:
+            return [(scene_idx, path, self.times_per_scene) for scene_idx, path in shuffled]
+
+        n_seqs = len(shuffled)
+        if n_seqs >= self.world_size:
+            rank_items = [
+                item for idx, item in enumerate(shuffled)
+                if idx % self.world_size == self.rank
+            ]
+        else:
+            rank_items = [shuffled[self.rank % n_seqs]]
+
+        target_per_rank = self._samples_per_rank()
+        n_local = len(rank_items)
+        base = target_per_rank // n_local
+        rem = target_per_rank % n_local
+        return [
+            (scene_idx, path, base + (1 if local_i < rem else 0))
+            for local_i, (scene_idx, path) in enumerate(rank_items)
+        ]
+
+    def get_rank_scene_indices(self):
+        """Return the scene indices assigned to this rank for the current epoch."""
+        return [scene_idx for scene_idx, _, _ in self._get_rank_schedule()]
 
     def load_extrinsics(self, example_path):
         example = example_path / 'camera_pose.json'
@@ -233,34 +309,43 @@ class Dataset360Loc(IterableDataset):
         return sum(len(e) for e in extrinsics)
 
     def __iter__(self):
-        indexed_data = list(enumerate(self.data))
-        if self.stage == "train":
-            indexed_data = self.shuffle(indexed_data)
+        schedule = self._get_rank_schedule()
 
         worker_info = torch.utils.data.get_worker_info()
+        worker_id = 0
         if worker_info is not None:
-            indexed_data = [
+            worker_id = worker_info.id
+            schedule = [
                 item
-                for data_idx, item in enumerate(indexed_data)
-                if data_idx % worker_info.num_workers == worker_info.id
+                for item_idx, item in enumerate(schedule)
+                if item_idx % worker_info.num_workers == worker_info.id
             ]
 
-        for scene_idx, example_path in indexed_data:
+        sample_gen = None
+        if self.stage == "train":
+            sample_gen = torch.Generator()
+            sample_gen.manual_seed(
+                self.seed + self.epoch * 100003 + self.rank * 1009 + worker_id * 37
+            )
+
+        for scene_idx, example_path, seq_samples in schedule:
             frames, extrinsics_orig = self.load_extrinsics(example_path)
             scene = self.scene_names[scene_idx]
 
+            images_u8 = None
             if self.stage == "train":
                 images_path = [example_path / 'image' / frame for frame in frames]
-                images = self.convert_images(images_path)
+                images_u8 = self.convert_images_uint8(images_path)
 
-            for sample_i in range(self.times_per_scene):
+            for sample_i in range(seq_samples):
                 context_indices, target_indices = two_sample(
                     scene,
                     extrinsics_orig,
-                    self.times_per_scene,
+                    seq_samples,
                     stage=self.stage,
                     i=sample_i,
                     novel_only=self.novel_only,
+                    generator=sample_gen,
                 )
                 if context_indices is None:
                     break
@@ -271,10 +356,10 @@ class Dataset360Loc(IterableDataset):
                 target_extrinsics_relative = torch.inverse(ref_extrinsics) @ target_extrinsics
                 context_extrinsics_relative = torch.inverse(ref_extrinsics) @ context_extrinsics
 
-                # Load the images.
+                # Load the images (convert uint8 slice -> float32 [0, 1] per sample on train).
                 if self.stage == "train":
-                    context_images = images[context_indices]
-                    target_images = images[target_indices]
+                    context_images = images_u8[context_indices].to(dtype=torch.float32).div_(255.0)
+                    target_images = images_u8[target_indices].to(dtype=torch.float32).div_(255.0)
                 else:
                     context_images_path = [example_path / 'image' / frames[j] for j in context_indices]
                     context_images = self.convert_images(context_images_path)
@@ -359,6 +444,8 @@ class Dataset360Loc(IterableDataset):
                     "has_gt_depth": torch.tensor(has_gt_depth, dtype=torch.bool),
                 }
 
+            del images_u8
+
     def convert_depths(self, depths, kind="depth_metric/*_depth.npy"):
         torch_depths = []
         for depth_path in depths:
@@ -367,22 +454,39 @@ class Dataset360Loc(IterableDataset):
                 depth = torch.tensor(depth, dtype=torch.float32)
                 if depth.ndim == 2:
                     depth = depth.unsqueeze(0)
-                depth = F.interpolate(
-                    depth.unsqueeze(0),
-                    size=(self.height, self.width),
-                    mode='nearest',
-                ).squeeze(0)
+                if depth.shape[-2:] != (self.height, self.width):
+                    depth = F.interpolate(
+                        depth.unsqueeze(0),
+                        size=(self.height, self.width),
+                        mode='nearest',
+                    ).squeeze(0)
                 torch_depths.append(depth)
             else:
                 self._warn_missing_once(kind, str(depth_path))
                 torch_depths.append(torch.zeros((1, self.height, self.width), dtype=torch.float32))
         return torch.stack(torch_depths)
 
+    def convert_images_uint8(self, images):
+        """Load RGB frames into a pre-allocated uint8 tensor [N, 3, H, W] (4x less RAM than float32)."""
+        out = torch.empty((len(images), 3, self.height, self.width), dtype=torch.uint8)
+        for idx, image_path in enumerate(images):
+            resolved = _resolve_image_path(image_path)
+            with Image.open(resolved) as image:
+                if image.mode != "RGB":
+                    image = image.convert("RGB")
+                if image.size != (self.width, self.height):
+                    image = image.resize([self.width, self.height], Image.LANCZOS)
+                arr = np.array(image, dtype=np.uint8, copy=True)
+                out[idx] = torch.from_numpy(arr).permute(2, 0, 1)
+        return out
+
     def convert_images(self, images):
         torch_images = []
         for image_path in images:
             resolved = _resolve_image_path(image_path)
             with Image.open(resolved) as image:
+                if image.mode != "RGB":
+                    image = image.convert("RGB")
                 if image.size != (self.width, self.height):
                     image = image.resize([self.width, self.height], Image.LANCZOS)
                 torch_images.append(self.to_tensor(image))
@@ -417,7 +521,7 @@ class Dataset360Loc(IterableDataset):
         return repeat(value, "-> v", v=num_views)
 
     def __len__(self) -> int:
-        return len(self.data) * self.times_per_scene
+        return self._samples_per_rank()
 
 
 def get_generator(seed):
@@ -438,6 +542,11 @@ def load_360Loc_data(
     novel_only: bool = False,
     times_per_scene=None,
     num_workers=None,
+    height: int = pano_height,
+    width: int = pano_width,
+    rank: int = 0,
+    world_size: int = 1,
+    seed: int = 1111,
 ):
     """Build DataLoader for 360Loc panoramic evaluation or training."""
     Loc360 = Dataset360Loc(
@@ -445,29 +554,34 @@ def load_360Loc_data(
         data_root=data_root,
         novel_only=novel_only,
         times_per_scene=times_per_scene,
+        height=height,
+        width=width,
+        rank=rank,
+        world_size=world_size,
+        seed=seed,
     )
 
     if num_workers is None:
         num_workers = 1
 
     if stage == 'train':
-        seed = 1234
-        persistent_workers = num_workers > 0
+        dl_seed = 1234 + int(rank)
+        persistent_workers = False
     elif stage == 'val':
-        seed = 3456
+        dl_seed = 3456
         persistent_workers = False
     elif stage == 'test':
-        seed = 2345
+        dl_seed = 2345
         persistent_workers = False
     else:
-        seed = 6789
+        dl_seed = 6789
         persistent_workers = False
 
     dataloader = DataLoader(
         Loc360,
         batch_size=batch_size,
         num_workers=num_workers,
-        generator=get_generator(seed),
+        generator=get_generator(dl_seed),
         worker_init_fn=worker_init_fn,
         persistent_workers=persistent_workers,
         shuffle=False,

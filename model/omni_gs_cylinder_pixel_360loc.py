@@ -33,6 +33,7 @@ import numpy as np
 import cv2
 # import matplotlib.cm as cm # 不再需要 colormap
 
+@torch.cuda.amp.autocast(enabled=False)
 def transform_points(points, extrinsics):
     """
     使用相机外参矩阵变换一批点云。
@@ -44,6 +45,8 @@ def transform_points(points, extrinsics):
     返回:
     torch.Tensor: 形状为 [B, N, 3] 的变换后的点云张量。
     """
+    points = points.float()
+    extrinsics = extrinsics.float()
     # 获取批次大小 B 和点的数量 N
     B, N, _ = points.shape
 
@@ -144,6 +147,8 @@ class OmniGaussianOriginal360Loc(BaseModule):
                  loss_args=None,
                  dataset_params=None,
                  use_checkpoint=False,
+                 use_lpips_checkpoint=None,
+                 lpips_max_hw=None,
                  task=None,
                  **kwargs,
                  ):
@@ -164,10 +169,29 @@ class OmniGaussianOriginal360Loc(BaseModule):
 
         self.renderer = GaussianRenderer(self.device, **camera_args)
 
+        if use_lpips_checkpoint is None:
+            use_lpips_checkpoint = (
+                bool(loss_args.get("use_lpips_checkpoint", False))
+                if loss_args is not None
+                else False
+            )
+        else:
+            use_lpips_checkpoint = bool(use_lpips_checkpoint)
+        if lpips_max_hw is None and loss_args is not None:
+            lpips_max_hw = loss_args.get("lpips_max_hw", None)
+        self.use_lpips_checkpoint = use_lpips_checkpoint
+        self.lpips_max_hw = (
+            (int(lpips_max_hw[0]), int(lpips_max_hw[1]))
+            if lpips_max_hw is not None
+            else None
+        )
+
         # Perceptual loss
-        if self.loss_args.weight_perceptual > 0:
-            # self.perceptual_loss = LPIPS(net="vgg")
-            self.perceptual_loss = LPIPS().eval()
+        if self.loss_args.weight_perceptual > 0 or self.loss_args.get("weight_perceptual_vol", 0) > 0:
+            self.perceptual_loss = LPIPS(
+                use_lpips_checkpoint=self.use_lpips_checkpoint,
+                lpips_max_hw=self.lpips_max_hw,
+            ).eval()
         else:
             self.perceptual_loss = None
 
@@ -260,34 +284,31 @@ class OmniGaussianOriginal360Loc(BaseModule):
         # for volume-gs
         img_metas = []
         bs, v, c, h, w = batch["inputs"]["rgb"].shape
-        for w2i in batch["inputs_vol"]["w2i"]:
-            # 1. 動態獲取當前樣本的視圖數量 v
-            v = w2i.shape[0]
-            if v < 2: # 如果視圖少於2個，無法計算相對姿態，跳過或只用絕對姿態
-                img_metas.append({"lidar2img": w2i, "img_shape": [[h, w]] * v})
-                continue
+        with torch.cuda.amp.autocast(enabled=False):
+            for w2i in batch["inputs_vol"]["w2i"]:
+                w2i = w2i.to(device_id, dtype=torch.float32)
+                # 1. 動態獲取當前樣本的視圖數量 v
+                v = w2i.shape[0]
+                if v < 2: # 如果視圖少於2個，無法計算相對姿態，跳過或只用絕對姿態
+                    img_metas.append({"lidar2img": w2i, "img_shape": [[h, w]] * v})
+                    continue
 
-            # 2. 循環遍歷每一個視圖，將其輪流作為參考視圖 (reference camera)
-            for i in range(v):
-                # 複製一份原始姿態，以防修改原數據
-                w2i_relative = w2i.clone()
+                # 2. 循環遍歷每一個視圖，將其輪流作為參考視圖 (reference camera)
+                for i in range(v):
+                    # 複製一份原始姿態，以防修改原數據
+                    w2i_relative = w2i.clone()
 
-                # 選取第 i 個視圖作為參考相機
-                ref_cam = w2i[i]
+                    # 選取第 i 個視圖作為參考相機
+                    ref_cam = w2i[i]
 
-                # 計算參考相機的逆矩陣，用於將世界坐標轉換到該相機的坐標系
-                ref_cam_inv = ref_cam.inverse()
+                    # 計算參考相機的逆矩陣，用於將世界坐標轉換到該相機的坐標系
+                    ref_cam_inv = ref_cam.inverse()
 
-                # 3. 使用向量化操作，將所有視圖的姿態都轉換為相對於 ref_cam 的姿態
-                # 這裡的矩陣乘法 @ 會自動進行廣播 (broadcasting)
-                # w2i 的形狀是 [v, 4, 4], ref_cam_inv 的形狀是 [4, 4]
-                # PyTorch 會將 ref_cam_inv 與 w2i 中的每一個 4x4 矩陣相乘
-                w2i_relative = w2i @ ref_cam_inv
+                    # 3. 使用向量化操作，將所有視圖的姿態都轉換為相對於 ref_cam 的姿態
+                    w2i_relative = w2i @ ref_cam_inv
 
-                # 此時，w2i_relative[i] 將會是一個單位矩陣，因為它是 ref_cam @ ref_cam_inv
-
-                # 4. 將這一組增強後的相對姿態添加到 meta 列表中
-                img_metas.append({"lidar2img": w2i_relative, "img_shape": [[h, w]] * v})
+                    # 4. 將這一組增強後的相對姿態添加到 meta 列表中
+                    img_metas.append({"lidar2img": w2i_relative, "img_shape": [[h, w]] * v})
         data_dict["img_metas"] = img_metas
         # for render and loss and eval
         data_dict["output_imgs"] = batch["outputs"]["rgb"].to(device_id, dtype=self.dtype)
@@ -339,8 +360,10 @@ class OmniGaussianOriginal360Loc(BaseModule):
         tmp_gaussians_pixel = rearrange(tmp_gaussians_pixel, 'b v n c -> (b v) n c').contiguous()
         tmp_gaussians_feat = rearrange(gaussians_feat, "b v hw c -> b (v hw) c").unsqueeze(1).repeat(1,v,1,1).contiguous()
         volume_gaussians_feat = rearrange(tmp_gaussians_feat, 'b v n c -> (b v) n c').contiguous()
-        tmp_gaussians_points = transform_points(tmp_gaussians_pixel[..., :3], rearrange(torch.inverse(data_dict["c2ws"]), "b v h w -> (b v) h w"))
-        volume_gaussians_pixel = torch.cat([tmp_gaussians_points, tmp_gaussians_pixel[..., 3:]], dim=-1)
+        with torch.cuda.amp.autocast(enabled=False):
+            c2ws_inv = rearrange(torch.inverse(data_dict["c2ws"].float()), "b v h w -> (b v) h w")
+        tmp_gaussians_points = transform_points(tmp_gaussians_pixel[..., :3], c2ws_inv)
+        volume_gaussians_pixel = torch.cat([tmp_gaussians_points, tmp_gaussians_pixel[..., 3:].float()], dim=-1)
 
         gaussians_pixel = rearrange(gaussians_pixel, "b v hw c -> (b v) hw c")
         gaussians_feat = rearrange(gaussians_feat, "b v hw c -> (b v) hw c")
@@ -370,7 +393,7 @@ class OmniGaussianOriginal360Loc(BaseModule):
             )
 
         new_gaussian_points = transform_points(gaussians_volume[..., :3], rearrange(data_dict["c2ws"], "b v h w -> (b v) h w"))
-        gaussians_volume = torch.cat([new_gaussian_points, gaussians_volume[..., 3:]], dim=-1)
+        gaussians_volume = torch.cat([new_gaussian_points, gaussians_volume[..., 3:].float()], dim=-1)
 
         gaussians_all = torch.cat([gaussians_pixel, gaussians_volume], dim=1)
 
@@ -390,15 +413,24 @@ class OmniGaussianOriginal360Loc(BaseModule):
             rays_d=None
         )
 
+        needs_pixel_render = (
+            split == "val"
+            or self.loss_args.recon_loss_vol_type == "l2_mask_self"
+            or self.loss_args.depth_abs_loss_vol_type == "mask_self"
+        )
         if split == "train" or split == "val":
-            render_pkg_pixel = self.renderer.render(
-                gaussians=gaussians_pixel,
-                c2w=render_c2w,
-                fovx=render_fovxs,
-                fovy=render_fovys,
-                rays_o=None,
-                rays_d=None
-            )
+            if needs_pixel_render:
+                with torch.no_grad():
+                    render_pkg_pixel = self.renderer.render(
+                        gaussians=gaussians_pixel.detach(),
+                        c2w=render_c2w,
+                        fovx=render_fovxs,
+                        fovy=render_fovys,
+                        rays_o=None,
+                        rays_d=None
+                    )
+            else:
+                render_pkg_pixel = None
             render_pkg_volume = self.renderer.render(
                 gaussians=gaussians_volume,
                 c2w=render_c2w,
@@ -410,40 +442,35 @@ class OmniGaussianOriginal360Loc(BaseModule):
         else:
             render_pkg_pixel, render_pkg_volume = None, None
 
-        # fuse
-        tmp_pixel_img = rearrange(render_pkg_fuse["image"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 3 h w
-        tmp_pixel_depth = rearrange(render_pkg_fuse["depth"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 1 h w
+        # Inverse-distance multi-view blending in FP32
+        with torch.cuda.amp.autocast(enabled=False):
+            target = repeat(data_dict["output_c2ws"][:, :, :3, 3].float(), "b v d -> b v vc d", vc=data_dict["c2ws"].shape[1])
+            context = repeat(data_dict["c2ws"][:, :, :3, 3].float(), "b vc d -> b v vc d", v=data_dict["output_c2ws"].shape[1])
+            dist = torch.norm(target - context, dim=-1)
 
-        target = repeat(data_dict["output_c2ws"][:, :, :3, 3], "b v d -> b v vc d", vc=data_dict["c2ws"].shape[1])
-        context = repeat(data_dict["c2ws"][:, :, :3, 3], "b vc d -> b v vc d", v=data_dict["output_c2ws"].shape[1])
-        dist = torch.norm(target - context, dim=-1)
+            eps = 1e-8
+            inv_dist = 1.0 / (dist + eps)
+            weights = inv_dist / inv_dist.sum(-1, keepdim=True)
 
-        eps = 1e-8
-        inv_dist = 1.0 / (dist + eps)
-        weights = inv_dist / inv_dist.sum(-1, keepdim=True)
+            # fuse
+            tmp_pixel_img = rearrange(render_pkg_fuse["image"].float(), "(b v) vc c h w -> b vc v c h w", b=bs, v=v)
+            tmp_pixel_depth = rearrange(render_pkg_fuse["depth"].float(), "(b v) vc c h w -> b vc v c h w", b=bs, v=v)
+            render_pkg_fuse["image"] = (tmp_pixel_img * weights[..., None, None, None]).sum(dim=2, keepdim=False)
+            render_pkg_fuse["depth"] = (tmp_pixel_depth * weights[..., None, None, None]).sum(dim=2, keepdim=False)
 
-        # weights = 0.5 * torch.ones_like(weights)
-        tmp_pixel_img = tmp_pixel_img * weights[..., None, None, None]
-        render_pkg_fuse["image"] = tmp_pixel_img.sum(dim=2, keepdim=False) # b v 3 h w
-        tmp_pixel_depth = tmp_pixel_depth * weights[..., None, None, None]
-        render_pkg_fuse["depth"] = tmp_pixel_depth.sum(dim=2, keepdim=False) # b v 1 h w
+            # pixel
+            if render_pkg_pixel is not None:
+                tmp_pixel_img = rearrange(render_pkg_pixel["image"].float(), "(b v) vc c h w -> b vc v c h w", b=bs, v=v)
+                tmp_pixel_depth = rearrange(render_pkg_pixel["depth"].float(), "(b v) vc c h w -> b vc v c h w", b=bs, v=v)
+                render_pkg_pixel["image"] = (tmp_pixel_img * weights[..., None, None, None]).sum(dim=2, keepdim=False)
+                render_pkg_pixel["depth"] = (tmp_pixel_depth * weights[..., None, None, None]).sum(dim=2, keepdim=False)
 
-        # pixel
-        tmp_pixel_img = rearrange(render_pkg_pixel["image"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 3 h w
-        tmp_pixel_depth = rearrange(render_pkg_pixel["depth"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 1 h w
-
-        tmp_pixel_img = tmp_pixel_img * weights[..., None, None, None]
-        render_pkg_pixel["image"] = tmp_pixel_img.sum(dim=2, keepdim=False) # b v 3 h w
-        tmp_pixel_depth = tmp_pixel_depth * weights[..., None, None, None]
-        render_pkg_pixel["depth"] = tmp_pixel_depth.sum(dim=2, keepdim=False) # b v 1 h w
-        # volume
-        tmp_volume_img = rearrange(render_pkg_volume["image"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 3 h w
-        tmp_volume_depth = rearrange(render_pkg_volume["depth"], "(b v) vc c h w -> b vc v c h w", b=bs, v=v) # b v vc 1 h w
-
-        tmp_volume_img = tmp_volume_img * weights[..., None, None, None]
-        render_pkg_volume["image"] = tmp_volume_img.sum(dim=2, keepdim=False) # b v 3 h w
-        tmp_volume_depth = tmp_volume_depth * weights[..., None, None, None]
-        render_pkg_volume["depth"] = tmp_volume_depth.sum(dim=2, keepdim=False) # b v 1 h w
+            # volume
+            if render_pkg_volume is not None:
+                tmp_volume_img = rearrange(render_pkg_volume["image"].float(), "(b v) vc c h w -> b vc v c h w", b=bs, v=v)
+                tmp_volume_depth = rearrange(render_pkg_volume["depth"].float(), "(b v) vc c h w -> b vc v c h w", b=bs, v=v)
+                render_pkg_volume["image"] = (tmp_volume_img * weights[..., None, None, None]).sum(dim=2, keepdim=False)
+                render_pkg_volume["depth"] = (tmp_volume_depth * weights[..., None, None, None]).sum(dim=2, keepdim=False)
 
         # ======================== losses ======================== #
         loss = 0.0
@@ -454,7 +481,6 @@ class OmniGaussianOriginal360Loc(BaseModule):
 
         # =================== Data preparation =================== #
         rgb_gt = data_dict["output_imgs"]
-        # rgb_gt = self.E2C(rgb_gt)
         data_dict["rgb_gt"] = rgb_gt
         depth_m_gt = data_dict["output_depths_m"]
         conf_m_gt = data_dict["output_confs_m"]
@@ -477,97 +503,88 @@ class OmniGaussianOriginal360Loc(BaseModule):
                         (output_positions[..., 2] >= z_start) & (output_positions[..., 2] <= z_end)
             mask_dptm = mask_dptm.float()
 
-        # mask_dptm = self.E2C(mask_dptm).squeeze(2)
         data_dict["mask_dptm"] = mask_dptm
 
-        test_img = to_pil_image(render_pkg_pixel["image"][0,0].clip(min=0, max=1))
-        test_img.save('render_pixel_360Loc.png')
-        test_img = to_pil_image(render_pkg_fuse["image"][0,0].clip(min=0, max=1))
-        test_img.save('render_fuse_360Loc.png')
-        test_img = to_pil_image(render_pkg_volume["image"][0,0].clip(min=0, max=1))
-        test_img.save('render_volume_360Loc.png')
-        test_img = to_pil_image(rgb_gt[0,0].clip(min=0, max=1))
-        test_img.save('render_gt_360Loc.png')
-        # onlyDepth(render_pkg_volume["depth"][0,0,0], save_name='render_depth_mp3d_double.png')
-
         # ======================== RGB loss ======================== #
-        if self.loss_args.weight_recon > 0:
-            # RGB loss for omni-gs
-            if self.loss_args.recon_loss_type == "l1":
-                rec_loss = torch.abs(rgb_gt - render_pkg_fuse["image"])
-            elif self.loss_args.recon_loss_type == "l2":
-                rec_loss = (rgb_gt - render_pkg_fuse["image"]) ** 2
-            loss = loss + (rec_loss.mean() * self.loss_args.weight_recon)
-            set_loss("recon", split, rec_loss.mean(), self.loss_args.weight_recon)
-        if self.loss_args.weight_recon_vol > 0:
-            # RGB loss for volume-gs
-            if self.loss_args.recon_loss_vol_type == "l1":
-                rec_loss_vol = torch.abs(rgb_gt - render_pkg_volume["image"])
-            elif self.loss_args.recon_loss_vol_type == "l2":
-                rec_loss_vol = (rgb_gt - render_pkg_volume["image"]) ** 2
-            elif self.loss_args.recon_loss_vol_type == "l2_mask" or self.loss_args.recon_loss_vol_type == "l2_mask_self":
-                rec_loss_vol = (rgb_gt * mask_dptm.unsqueeze(2) - render_pkg_volume["image"] * mask_dptm.unsqueeze(2)) ** 2
-            loss = loss + (rec_loss_vol.mean() * self.loss_args.weight_recon_vol)
-            set_loss("recon_vol", split, rec_loss_vol.mean(), self.loss_args.weight_recon_vol)
+        with torch.cuda.amp.autocast(enabled=False):
+            rgb_gt_fp32 = rgb_gt.float()
+            if self.loss_args.weight_recon > 0:
+                # RGB loss for omni-gs
+                if self.loss_args.recon_loss_type == "l1":
+                    rec_loss = torch.abs(rgb_gt_fp32 - render_pkg_fuse["image"].float())
+                elif self.loss_args.recon_loss_type == "l2":
+                    rec_loss = (rgb_gt_fp32 - render_pkg_fuse["image"].float()) ** 2
+                loss = loss + (rec_loss.mean() * self.loss_args.weight_recon)
+                set_loss("recon", split, rec_loss.mean(), self.loss_args.weight_recon)
+            if self.loss_args.weight_recon_vol > 0:
+                # RGB loss for volume-gs
+                if self.loss_args.recon_loss_vol_type == "l1":
+                    rec_loss_vol = torch.abs(rgb_gt_fp32 - render_pkg_volume["image"].float())
+                elif self.loss_args.recon_loss_vol_type == "l2":
+                    rec_loss_vol = (rgb_gt_fp32 - render_pkg_volume["image"].float()) ** 2
+                elif self.loss_args.recon_loss_vol_type == "l2_mask" or self.loss_args.recon_loss_vol_type == "l2_mask_self":
+                    rec_loss_vol = (rgb_gt_fp32 * mask_dptm.unsqueeze(2) - render_pkg_volume["image"].float() * mask_dptm.unsqueeze(2)) ** 2
+                loss = loss + (rec_loss_vol.mean() * self.loss_args.weight_recon_vol)
+                set_loss("recon_vol", split, rec_loss_vol.mean(), self.loss_args.weight_recon_vol)
 
         # ==================== Perceptual loss ===================== #
+        render_h, render_w = render_pkg_fuse["image"].shape[-2:]
         if self.loss_args.weight_perceptual > 0:
             # Perceptual loss for omni-gs
-            ## resize images to smaller size to save memory
             p_inp_pred = maybe_resize(
-                render_pkg_fuse["image"].reshape(-1, 3, self.camera_args.resolution[0], self.camera_args.resolution[1]),
+                render_pkg_fuse["image"].reshape(-1, 3, render_h, render_w),
                 tgt_reso=self.loss_args.perceptual_resolution
             )
             p_inp_gt = maybe_resize(
-                rgb_gt.reshape(-1, 3, self.camera_args.resolution[0], self.camera_args.resolution[1]),
+                rgb_gt.reshape(-1, 3, render_h, render_w),
                 tgt_reso=self.loss_args.perceptual_resolution
             )
             p_loss = self.perceptual_loss(p_inp_pred, p_inp_gt)
             p_loss = rearrange(p_loss, "(b v) c h w -> b v c h w", b=bs)
-            p_loss = p_loss.mean()
+            p_loss = p_loss.float().mean()
             loss = loss + (p_loss * self.loss_args.weight_perceptual)
             set_loss("perceptual", split, p_loss, self.loss_args.weight_perceptual)
         if self.loss_args.weight_perceptual_vol > 0:
             # Perceptual loss for volume-gs
             p_inp_pred_vol = maybe_resize(
-                render_pkg_volume["image"].reshape(-1, 3, self.camera_args.resolution[0], self.camera_args.resolution[1]),
+                render_pkg_volume["image"].reshape(-1, 3, render_h, render_w),
                 tgt_reso=self.loss_args.perceptual_resolution
             )
             p_inp_gt = maybe_resize(
-                rgb_gt.reshape(-1, 3, self.camera_args.resolution[0], self.camera_args.resolution[1]),
+                rgb_gt.reshape(-1, 3, render_h, render_w),
                 tgt_reso=self.loss_args.perceptual_resolution
             )
             p_inp_mask_vol = maybe_resize(
-                mask_dptm.reshape(-1, 1, self.camera_args.resolution[0], self.camera_args.resolution[1]),
+                mask_dptm.reshape(-1, 1, render_h, render_w),
                 tgt_reso=self.loss_args.perceptual_resolution
             )
             p_loss_vol = self.perceptual_loss(p_inp_pred_vol * p_inp_mask_vol, p_inp_gt * p_inp_mask_vol)
             p_loss_vol = rearrange(p_loss_vol, "(b v) c h w -> b v c h w", b=bs)
-            p_loss_vol = p_loss_vol.mean()
+            p_loss_vol = p_loss_vol.float().mean()
             loss = loss + (p_loss_vol * self.loss_args.weight_perceptual_vol)
             set_loss("perceptual_vol", split, p_loss_vol, self.loss_args.weight_perceptual_vol)
 
         # ==================== Depth loss ===================== #
-        ## Depth loss for omni-gs. For regularization use.
-        # depth_m_gt = self.E2C(depth_m_gt).squeeze(2)
-        # conf_m_gt = self.E2C(conf_m_gt).squeeze(2)
-        if self.loss_args.weight_depth_abs > 0:
-            depth_abs_loss = torch.abs(render_pkg_fuse["depth"] - depth_m_gt)
-            depth_abs_loss = depth_abs_loss * conf_m_gt
-            depth_abs_loss = depth_abs_loss.mean()
-            loss = loss + self.loss_args.weight_depth_abs * depth_abs_loss
-            set_loss("depth_abs", split, depth_abs_loss, self.loss_args.weight_depth_abs)
-        ## Depth loss for volume-gs
-        if self.loss_args.weight_depth_abs_vol > 0:
-            if self.loss_args.depth_abs_loss_vol_type == "mask":
-                depth_abs_loss_vol = torch.abs(render_pkg_volume["depth"] * mask_dptm.unsqueeze(2) - depth_m_gt * mask_dptm.unsqueeze(2))
-                depth_abs_loss_vol = depth_abs_loss_vol * conf_m_gt
-            elif self.loss_args.depth_abs_loss_vol_type == "mask_self":
-                depth_m_gt_pseudo = render_pkg_pixel["depth"].detach()
-                depth_abs_loss_vol = torch.abs(render_pkg_volume["depth"] * mask_dptm.unsqueeze(2) - depth_m_gt_pseudo * mask_dptm.unsqueeze(2))
-            depth_abs_loss_vol = depth_abs_loss_vol.mean()
-            loss = loss + self.loss_args.weight_depth_abs_vol * depth_abs_loss_vol
-            set_loss("depth_abs_vol", split, depth_abs_loss_vol, self.loss_args.weight_depth_abs_vol)
+        with torch.cuda.amp.autocast(enabled=False):
+            depth_m_gt_fp32 = depth_m_gt.float()
+            conf_m_gt_fp32 = conf_m_gt.float()
+            if self.loss_args.weight_depth_abs > 0:
+                depth_abs_loss = torch.abs(render_pkg_fuse["depth"].float() - depth_m_gt_fp32)
+                depth_abs_loss = depth_abs_loss * conf_m_gt_fp32
+                depth_abs_loss = depth_abs_loss.mean()
+                loss = loss + self.loss_args.weight_depth_abs * depth_abs_loss
+                set_loss("depth_abs", split, depth_abs_loss, self.loss_args.weight_depth_abs)
+            ## Depth loss for volume-gs
+            if self.loss_args.weight_depth_abs_vol > 0:
+                if self.loss_args.depth_abs_loss_vol_type == "mask":
+                    depth_abs_loss_vol = torch.abs(render_pkg_volume["depth"].float() * mask_dptm.unsqueeze(2) - depth_m_gt_fp32 * mask_dptm.unsqueeze(2))
+                    depth_abs_loss_vol = depth_abs_loss_vol * conf_m_gt_fp32
+                elif self.loss_args.depth_abs_loss_vol_type == "mask_self":
+                    depth_m_gt_pseudo = render_pkg_pixel["depth"].detach().float()
+                    depth_abs_loss_vol = torch.abs(render_pkg_volume["depth"].float() * mask_dptm.unsqueeze(2) - depth_m_gt_pseudo * mask_dptm.unsqueeze(2))
+                depth_abs_loss_vol = depth_abs_loss_vol.mean()
+                loss = loss + self.loss_args.weight_depth_abs_vol * depth_abs_loss_vol
+                set_loss("depth_abs_vol", split, depth_abs_loss_vol, self.loss_args.weight_depth_abs_vol)
 
         return loss, loss_terms, render_pkg_fuse, render_pkg_pixel, render_pkg_volume, gaussians_all, gaussians_pixel, gaussians_volume, data_dict
 

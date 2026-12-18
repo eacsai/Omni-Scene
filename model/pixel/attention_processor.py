@@ -100,6 +100,20 @@ class KVCompressAttnProcessor(nn.Module):
         key = key.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
         value = value.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
 
+        # Under CUDA bf16/fp16 autocast, LayerNorm inside downsample_2d upcasts
+        # key/value to fp32 while query stays in autocast dtype. Align dtypes so
+        # SDPA dispatches cleanly to FlashAttention-2 without mismatch/OOM.
+        if torch.is_autocast_enabled() and query.is_cuda:
+            sdpa_dtype = torch.get_autocast_gpu_dtype()
+            if query.dtype != sdpa_dtype:
+                query = query.to(sdpa_dtype)
+        if key.dtype != query.dtype:
+            key = key.to(query.dtype)
+        if value.dtype != query.dtype:
+            value = value.to(query.dtype)
+        if attention_mask is not None and attention_mask.is_floating_point() and attention_mask.dtype != query.dtype:
+            attention_mask = attention_mask.to(query.dtype)
+
         # the output of sdp = (batch, num_heads, seq_len, head_dim)
         # TODO: add support for attn.scale when we move to Torch 2.1
         hidden_states = F.scaled_dot_product_attention(
@@ -199,6 +213,20 @@ class KVCompressCrossViewAttnProcessor(KVCompressAttnProcessor):
 
         key = key.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
         value = value.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
+
+        # Under CUDA bf16/fp16 autocast, LayerNorm inside downsample_2d upcasts
+        # key/value to fp32 while query stays in autocast dtype. Align dtypes so
+        # SDPA dispatches cleanly to FlashAttention-2 without mismatch/OOM.
+        if torch.is_autocast_enabled() and query.is_cuda:
+            sdpa_dtype = torch.get_autocast_gpu_dtype()
+            if query.dtype != sdpa_dtype:
+                query = query.to(sdpa_dtype)
+        if key.dtype != query.dtype:
+            key = key.to(query.dtype)
+        if value.dtype != query.dtype:
+            value = value.to(query.dtype)
+        if attention_mask is not None and attention_mask.is_floating_point() and attention_mask.dtype != query.dtype:
+            attention_mask = attention_mask.to(query.dtype)
 
         # the output of sdp = (batch, num_heads, seq_len, head_dim)
         # TODO: add support for attn.scale when we move to Torch 2.1

@@ -138,6 +138,53 @@ class Depth2Normal(torch.nn.Module):
         return normal
 
 
+def _sanitize_gaussians_for_rasterizer(
+    means3D: Tensor,
+    rgbs: Tensor,
+    opacity: Tensor,
+    rotations: Tensor,
+    scales: Tensor,
+    min_scale: float = 1e-6,
+    max_scale: float = 3.0,
+):
+    """Guard pano_gaussian CUDA rasterizer against NaN/Inf/overflow Gaussians.
+
+    In pano_gaussian/cuda_rasterizer/forward.cu, a finite mean with NaN/Inf/overflow
+    cov2D (det = Inf - Inf = NaN) yields radii=0 while tiles_touched>0, leaving
+    binning keys uninitialized and causing an OOB illegal memory access in
+    identifyTileRanges on recycled CUDA allocator memory.
+    """
+    valid_g = (
+        torch.isfinite(means3D).all(dim=-1)
+        & torch.isfinite(rgbs).all(dim=-1)
+        & torch.isfinite(opacity).all(dim=-1)
+        & torch.isfinite(rotations).all(dim=-1)
+        & torch.isfinite(scales).all(dim=-1)
+    )
+    valid_m = valid_g.unsqueeze(-1)
+
+    means3D = torch.where(valid_m, means3D, torch.zeros_like(means3D))
+    rgbs = torch.where(valid_m, rgbs, torch.zeros_like(rgbs))
+    opacity = torch.where(valid_m, opacity, torch.zeros_like(opacity)).clamp(0.0, 1.0)
+
+    default_rot = rotations.new_tensor([1.0, 0.0, 0.0, 0.0]).expand_as(rotations)
+    rotations = torch.where(valid_m, rotations, default_rot)
+    rot_norm = torch.sqrt((rotations * rotations).sum(dim=-1, keepdim=True) + 1e-12)
+    rotations = torch.where(rot_norm > 1e-5, rotations / rot_norm, default_rot)
+
+    scales = torch.where(
+        valid_m, scales, torch.full_like(scales, 1e-4)
+    ).clamp(min=min_scale, max=max_scale)
+
+    return (
+        means3D.contiguous(),
+        rgbs.contiguous(),
+        opacity.contiguous(),
+        rotations.contiguous(),
+        scales.contiguous(),
+    )
+
+
 class GaussianRenderer:
     def __init__(
         self, 
@@ -177,6 +224,7 @@ class GaussianRenderer:
 
         self.rotation_activation = torch.nn.functional.normalize
 
+    @torch.cuda.amp.autocast(enabled=False)
     def render(
         self, 
         gaussians: Float[Tensor, "B N F"], 
@@ -200,6 +248,9 @@ class GaussianRenderer:
             fovy = fovx
 
         device = gaussians.device
+        bg_tensor = (self.bg_color if bg_color is None else bg_color).to(
+            device=device, dtype=torch.float32
+        )
         B, V = c2w.shape[:2]
 
         # loop of loop...
@@ -213,12 +264,15 @@ class GaussianRenderer:
             opacity = gaussians[b, :, 6:7].contiguous().float()
             rotations = gaussians[b, :, 7:11].contiguous().float()
             scales = gaussians[b, :, 11:].contiguous().float()
+            means3D, rgbs, opacity, rotations, scales = _sanitize_gaussians_for_rasterizer(
+                means3D, rgbs, opacity, rotations, scales
+            )
             means2D = torch.zeros_like(means3D, dtype=means3D.dtype, device=device)
 
             for v in range(V):
-                fovx_ = fovx[b, v].clone()
-                fovy_ = fovy[b, v].clone()
-                c2w_ = c2w[b, v].clone()
+                fovx_ = fovx[b, v].clone().float()
+                fovy_ = fovy[b, v].clone().float()
+                c2w_ = c2w[b, v].clone().float()
                 w2c, proj, cam_p = get_cam_info_gaussian(
                     c2w=c2w_, fovx=fovx_, fovy=fovy_, znear=self.znear, zfar=self.zfar
                 )
@@ -232,7 +286,7 @@ class GaussianRenderer:
                         image_width=self.resolution[1],
                         tanfovx=tan_half_fovx,
                         tanfovy=tan_half_fovy,
-                        bg=self.bg_color.to(device) if bg_color is None else bg_color,
+                        bg=bg_tensor,
                         scale_modifier=scale_modifier,
                         viewmatrix=w2c,
                         projmatrix=proj,
@@ -248,7 +302,7 @@ class GaussianRenderer:
                         image_width=self.resolution[1],
                         tanfovx=tan_half_fovx,
                         tanfovy=tan_half_fovy,
-                        bg=self.bg_color.to(device) if bg_color is None else bg_color,
+                        bg=bg_tensor,
                         scale_modifier=1.0,
                         viewmatrix=w2c,
                         projmatrix=proj,
@@ -398,6 +452,7 @@ class GaussianRenderer:
 
         return gaussians
     
+    @torch.cuda.amp.autocast(enabled=False)
     def render_orthographic(
         self, 
         gaussians: Float[Tensor, "B N F"],
@@ -411,6 +466,9 @@ class GaussianRenderer:
         bev_width: int = 256,
     ):
         device = gaussians.device
+        bg_tensor = (self.bg_color if bg_color is None else bg_color).to(
+            device=device, dtype=torch.float32
+        )
         B = gaussians.shape[0]
         images = []
         alphas = []
@@ -418,11 +476,14 @@ class GaussianRenderer:
         for b in range(B):
 
             means3D = gaussians[b, :, 0:3].contiguous().float()
-            means2D = torch.zeros_like(means3D, dtype=means3D.dtype, device=device)
             rgbs = gaussians[b, :, 3:6].contiguous().float() # [N, 3]
             opacity = gaussians[b, :, 6:7].contiguous().float()
             rotations = gaussians[b, :, 7:11].contiguous().float()
             scales = gaussians[b, :, 11:].contiguous().float()
+            means3D, rgbs, opacity, rotations, scales = _sanitize_gaussians_for_rasterizer(
+                means3D, rgbs, opacity, rotations, scales
+            )
+            means2D = torch.zeros_like(means3D, dtype=means3D.dtype, device=device)
 
             minima = means3D.min(dim=0).values
             maxima = means3D.max(dim=0).values
@@ -469,7 +530,7 @@ class GaussianRenderer:
                     image_width=bev_width,
                     tanfovx=tan_half_fovx,
                     tanfovy=tan_half_fovy,
-                    bg=self.bg_color if bg_color is None else bg_color,
+                    bg=bg_tensor,
                     scale_modifier=scale_modifier,
                     viewmatrix=w2c,
                     projmatrix=proj,
@@ -485,7 +546,7 @@ class GaussianRenderer:
                     image_width=bev_width,
                     tanfovx=tan_half_fovx,
                     tanfovy=tan_half_fovy,
-                    bg=self.bg_color if bg_color is None else bg_color,
+                    bg=bg_tensor,
                     scale_modifier=scale_modifier,
                     viewmatrix=w2c,
                     projmatrix=proj,

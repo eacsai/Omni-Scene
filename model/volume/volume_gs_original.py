@@ -47,65 +47,57 @@ class VolumeGaussianOriginal(BaseModule):
         if candidate_gaussians is not None and candidate_feats is not None:
             bs = len(candidate_feats)
             _, c = candidate_feats[0].shape
-            project_feats_hw = candidate_feats[0].new_zeros((bs, self.tpv_h, self.tpv_w, c))
-            project_feats_zh = candidate_feats[0].new_zeros((bs, self.tpv_z, self.tpv_h, c))
-            project_feats_wz = candidate_feats[0].new_zeros((bs, self.tpv_w, self.tpv_z, c))
+            feat_dtype = candidate_feats[0].dtype
 
-            for i in range(bs):
-                candidate_xyzs_i = candidate_gaussians[i][..., :3]
-                
-                # Decare
-                candidate_hs_i = (self.tpv_h * (candidate_xyzs_i[..., 1] - self.pc_range[1]) / self.pc_yrange - 0.5).int()
-                candidate_ws_i = (self.tpv_w * (candidate_xyzs_i[..., 0] - self.pc_range[0]) / self.pc_xrange - 0.5).int()
-                candidate_zs_i = (self.tpv_z * (candidate_xyzs_i[..., 2] - self.pc_range[2]) / self.pc_zrange - 0.5).int()
-                
-                # Spherical
-                # eps = 1e-8
-                # candidate_hs_i = candidate_uv_map[i][:, 1]
-                # candidate_ws_i = candidate_uv_map[i][:, 0]
-                # candidate_zs_i = (self.tpv_z * candidate_depth_pred[i][:, 0] / self.pc_depth - 0.5).int()
-                # n, c
-                #candidate_feats_i = candidate_feats[[i, valid_mask]]
-                candidate_feats_i = candidate_feats[i]
-                # hw: n, 2
-                candidate_coords_hw_i = torch.stack([candidate_hs_i, candidate_ws_i], dim=-1)
-                linear_inds_hw_i = (candidate_coords_hw_i[..., 0] * self.tpv_w + candidate_coords_hw_i[..., 1]).to(dtype=torch.int64)
-                project_feats_hw_i = project_feats_hw[i].view(-1, c)
-                project_feats_hw_i.scatter_add_(0, linear_inds_hw_i.unsqueeze(-1).expand(-1, c), candidate_feats_i)
-                count_hw_i = project_feats_hw_i.new_zeros((self.tpv_h * self.tpv_w, c), dtype=torch.float32)
-                ones_hw_i = torch.ones_like(candidate_feats_i)
-                count_hw_i.scatter_add_(0, linear_inds_hw_i.unsqueeze(-1).expand(-1, c), ones_hw_i)
-                count_hw_i = torch.where(count_hw_i == 0, torch.ones_like(count_hw_i), count_hw_i)
-                project_feats_hw_i = (project_feats_hw_i / count_hw_i).view(self.tpv_h, self.tpv_w, c)
-                project_feats_hw[i] = project_feats_hw_i
+            with torch.cuda.amp.autocast(enabled=False):
+                project_feats_hw_list = []
+                project_feats_zh_list = []
+                project_feats_wz_list = []
 
-                # zh: n, 2
-                candidate_coords_zh_i = torch.stack([candidate_zs_i, candidate_hs_i], dim=-1)
-                linear_inds_zh_i = (candidate_coords_zh_i[..., 0] * self.tpv_h + candidate_coords_zh_i[..., 1]).to(dtype=torch.int64)
-                project_feats_zh_i = project_feats_zh[i].view(-1, c)
-                project_feats_zh_i.scatter_add_(0, linear_inds_zh_i.unsqueeze(-1).expand(-1, c), candidate_feats_i)
-                count_zh_i = project_feats_zh_i.new_zeros((self.tpv_z * self.tpv_h, c), dtype=torch.float32)
-                ones_zh_i = torch.ones_like(candidate_feats_i)
-                count_zh_i.scatter_add_(0, linear_inds_zh_i.unsqueeze(-1).expand(-1, c), ones_zh_i)
-                count_zh_i = torch.where(count_zh_i == 0, torch.ones_like(count_zh_i), count_zh_i)
-                project_feats_zh_i = (project_feats_zh_i / count_zh_i).view(self.tpv_z, self.tpv_h, c)
-                project_feats_zh[i] = project_feats_zh_i
+                for i in range(bs):
+                    candidate_xyzs_i = candidate_gaussians[i][..., :3].float()
 
-                # wz: n, 2
-                candidate_coords_wz_i = torch.stack([candidate_ws_i, candidate_zs_i], dim=-1)
-                linear_inds_wz_i = (candidate_coords_wz_i[..., 0] * self.tpv_z + candidate_coords_wz_i[..., 1]).to(dtype=torch.int64)
-                project_feats_wz_i = project_feats_wz[i].view(-1, c)
-                project_feats_wz_i.scatter_add_(0, linear_inds_wz_i.unsqueeze(-1).expand(-1, c), candidate_feats_i)
-                count_wz_i = project_feats_wz_i.new_zeros((self.tpv_w * self.tpv_z, c), dtype=torch.float32)
-                ones_wz_i = torch.ones_like(candidate_feats_i)
-                count_wz_i.scatter_add_(0, linear_inds_wz_i.unsqueeze(-1).expand(-1, c), ones_wz_i)
-                count_wz_i = torch.where(count_wz_i == 0, torch.ones_like(count_wz_i), count_wz_i)
-                project_feats_wz_i = (project_feats_wz_i / count_wz_i).view(self.tpv_w, self.tpv_z, c)
-                project_feats_wz[i] = project_feats_wz_i
-            
-            project_feats_hw = rearrange(project_feats_hw, "b h w c -> b c h w")
-            project_feats_zh = rearrange(project_feats_zh, "b h w c -> b c h w")
-            project_feats_wz = rearrange(project_feats_wz, "b h w c -> b c h w")
+                    # Decare
+                    candidate_hs_i = (self.tpv_h * (candidate_xyzs_i[..., 1] - self.pc_range[1]) / self.pc_yrange - 0.5).int().clamp(0, self.tpv_h - 1)
+                    candidate_ws_i = (self.tpv_w * (candidate_xyzs_i[..., 0] - self.pc_range[0]) / self.pc_xrange - 0.5).int().clamp(0, self.tpv_w - 1)
+                    candidate_zs_i = (self.tpv_z * (candidate_xyzs_i[..., 2] - self.pc_range[2]) / self.pc_zrange - 0.5).int().clamp(0, self.tpv_z - 1)
+
+                    candidate_feats_i = candidate_feats[i].float()
+                    ones_i = torch.ones_like(candidate_feats_i, dtype=torch.float32)
+
+                    # hw: n, 2
+                    candidate_coords_hw_i = torch.stack([candidate_hs_i, candidate_ws_i], dim=-1)
+                    linear_inds_hw_i = (candidate_coords_hw_i[..., 0] * self.tpv_w + candidate_coords_hw_i[..., 1]).to(dtype=torch.int64)
+                    project_feats_hw_i = candidate_feats_i.new_zeros((self.tpv_h * self.tpv_w, c), dtype=torch.float32)
+                    project_feats_hw_i.scatter_add_(0, linear_inds_hw_i.unsqueeze(-1).expand(-1, c), candidate_feats_i)
+                    count_hw_i = candidate_feats_i.new_zeros((self.tpv_h * self.tpv_w, c), dtype=torch.float32)
+                    count_hw_i.scatter_add_(0, linear_inds_hw_i.unsqueeze(-1).expand(-1, c), ones_i)
+                    count_hw_i = torch.where(count_hw_i == 0, torch.ones_like(count_hw_i), count_hw_i)
+                    project_feats_hw_list.append((project_feats_hw_i / count_hw_i).view(self.tpv_h, self.tpv_w, c))
+
+                    # zh: n, 2
+                    candidate_coords_zh_i = torch.stack([candidate_zs_i, candidate_hs_i], dim=-1)
+                    linear_inds_zh_i = (candidate_coords_zh_i[..., 0] * self.tpv_h + candidate_coords_zh_i[..., 1]).to(dtype=torch.int64)
+                    project_feats_zh_i = candidate_feats_i.new_zeros((self.tpv_z * self.tpv_h, c), dtype=torch.float32)
+                    project_feats_zh_i.scatter_add_(0, linear_inds_zh_i.unsqueeze(-1).expand(-1, c), candidate_feats_i)
+                    count_zh_i = candidate_feats_i.new_zeros((self.tpv_z * self.tpv_h, c), dtype=torch.float32)
+                    count_zh_i.scatter_add_(0, linear_inds_zh_i.unsqueeze(-1).expand(-1, c), ones_i)
+                    count_zh_i = torch.where(count_zh_i == 0, torch.ones_like(count_zh_i), count_zh_i)
+                    project_feats_zh_list.append((project_feats_zh_i / count_zh_i).view(self.tpv_z, self.tpv_h, c))
+
+                    # wz: n, 2
+                    candidate_coords_wz_i = torch.stack([candidate_ws_i, candidate_zs_i], dim=-1)
+                    linear_inds_wz_i = (candidate_coords_wz_i[..., 0] * self.tpv_z + candidate_coords_wz_i[..., 1]).to(dtype=torch.int64)
+                    project_feats_wz_i = candidate_feats_i.new_zeros((self.tpv_w * self.tpv_z, c), dtype=torch.float32)
+                    project_feats_wz_i.scatter_add_(0, linear_inds_wz_i.unsqueeze(-1).expand(-1, c), candidate_feats_i)
+                    count_wz_i = candidate_feats_i.new_zeros((self.tpv_w * self.tpv_z, c), dtype=torch.float32)
+                    count_wz_i.scatter_add_(0, linear_inds_wz_i.unsqueeze(-1).expand(-1, c), ones_i)
+                    count_wz_i = torch.where(count_wz_i == 0, torch.ones_like(count_wz_i), count_wz_i)
+                    project_feats_wz_list.append((project_feats_wz_i / count_wz_i).view(self.tpv_w, self.tpv_z, c))
+
+                project_feats_hw = rearrange(torch.stack(project_feats_hw_list, dim=0), "b h w c -> b c h w").to(feat_dtype)
+                project_feats_zh = rearrange(torch.stack(project_feats_zh_list, dim=0), "b h w c -> b c h w").to(feat_dtype)
+                project_feats_wz = rearrange(torch.stack(project_feats_wz_list, dim=0), "b h w c -> b c h w").to(feat_dtype)
             project_feats = [project_feats_hw, project_feats_zh, project_feats_wz]
         else:
             project_feats = [None, None, None]

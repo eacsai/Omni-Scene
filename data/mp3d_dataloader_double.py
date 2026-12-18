@@ -40,6 +40,8 @@ class DatasetMP3D(Dataset):
         stage='train',
         data_root=None,
         novel_only: bool = False,
+        height: int = pano_height,
+        width: int = pano_width,
     ):
         super().__init__()
         self.stage = stage
@@ -48,8 +50,8 @@ class DatasetMP3D(Dataset):
         # NOTE: update near & far; remember to DISABLE `apply_bounds_shim` in encoder
         self.near = 0.45
         self.far = 10.0
-        self.width = pano_width
-        self.height = pano_height
+        self.width = int(width)
+        self.height = int(height)
         self._warned_missing_depth = set()
 
         # scan folders under pano_grf root
@@ -57,8 +59,8 @@ class DatasetMP3D(Dataset):
             stage = "test"
 
         root_base = resolve_pano_grf_root(data_root)
-        height = 512
-        resolution = f"{height * 2}x{height}"
+        native_height = 512
+        resolution = f"{native_height * 2}x{native_height}"
         if stage == "test":
             self.roots = []
             split_defs = test_datasets
@@ -224,7 +226,10 @@ class DatasetMP3D(Dataset):
         torch_images = []
         for image_path in images:
             with Image.open(image_path) as image:
-                image = image.resize([self.width, self.height], Image.LANCZOS)
+                if image.mode != "RGB":
+                    image = image.convert("RGB")
+                if image.size != (self.width, self.height):
+                    image = image.resize([self.width, self.height], Image.LANCZOS)
                 torch_images.append(self.to_tensor(image))
         return torch.stack(torch_images)
 
@@ -234,7 +239,8 @@ class DatasetMP3D(Dataset):
         for image_path in images:
             if os.path.exists(image_path):
                 with Image.open(image_path) as image:
-                    image = image.resize([self.width, self.height], Image.LANCZOS)
+                    if image.size != (self.width, self.height):
+                        image = image.resize([self.width, self.height], Image.LANCZOS)
                     torch_images.append(self.to_tensor(image))
             else:
                 all_present = False
@@ -246,16 +252,17 @@ class DatasetMP3D(Dataset):
         torch_depths = []
         for depth_path in depths:
             if os.path.exists(depth_path):
-                depth = np.load(depth_path)
+                depth = np.load(depth_path, allow_pickle=False)
                 depth = torch.tensor(depth, dtype=torch.float32)
                 if depth.ndim == 2:
                     depth = depth.unsqueeze(0)
-                depth = F.interpolate(
-                    depth.unsqueeze(0),
-                    size=(self.height, self.width),
-                    mode='bilinear',
-                    align_corners=False,
-                ).squeeze(0)
+                if depth.shape[-2:] != (self.height, self.width):
+                    depth = F.interpolate(
+                        depth.unsqueeze(0),
+                        size=(self.height, self.width),
+                        mode='bilinear',
+                        align_corners=False,
+                    ).squeeze(0)
                 torch_depths.append(depth)
             else:
                 self._warn_missing_once(kind, str(depth_path))
@@ -281,9 +288,24 @@ def worker_init_fn(worker_id: int) -> None:
     np.random.seed(int(torch.utils.data.get_worker_info().seed) % (2**32 - 1))
 
 
-def load_MP3D_data(batch_size, stage='train', data_root=None, novel_only: bool = False, num_workers=None):
+def load_MP3D_data(
+    batch_size,
+    stage='train',
+    data_root=None,
+    novel_only: bool = False,
+    num_workers=None,
+    height: int = pano_height,
+    width: int = pano_width,
+    shuffle=None,
+):
     """Build DataLoader for MP3D / PanoGRF panoramic evaluation or training."""
-    MP3D = DatasetMP3D(stage=stage, data_root=data_root, novel_only=novel_only)
+    MP3D = DatasetMP3D(
+        stage=stage,
+        data_root=data_root,
+        novel_only=novel_only,
+        height=height,
+        width=width,
+    )
 
     if num_workers is None:
         env_workers = os.environ.get("CYLINDERSPLAT_NUM_WORKERS")
@@ -291,6 +313,11 @@ def load_MP3D_data(batch_size, stage='train', data_root=None, novel_only: bool =
             num_workers = int(env_workers)
         else:
             num_workers = min(8, os.cpu_count() or 1)
+
+    if shuffle is None:
+        shuffle = (stage == 'train')
+    else:
+        shuffle = bool(shuffle)
 
     if stage == 'train':
         seed = 1234
@@ -312,6 +339,6 @@ def load_MP3D_data(batch_size, stage='train', data_root=None, novel_only: bool =
         generator=get_generator(seed),
         worker_init_fn=worker_init_fn,
         persistent_workers=persistent_workers,
-        shuffle=False,
+        shuffle=shuffle,
     )
     return dataloader

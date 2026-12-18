@@ -36,10 +36,15 @@ def resize_image(input_image, resolution):
 
 
 def maybe_resize(tensor, tgt_reso, interp_mode="bilinear"): # "nearest" or "bilinear"
-    if type(tgt_reso) == type([]):
-        tensor = F.interpolate(
-            tensor, size=tgt_reso, mode=interp_mode, antialias=interp_mode=="bilinear"
-        )
+    if isinstance(tgt_reso, (list, tuple)):
+        tgt_h, tgt_w = int(tgt_reso[0]), int(tgt_reso[1])
+        if tensor.shape[-2] != tgt_h or tensor.shape[-1] != tgt_w:
+            tensor = F.interpolate(
+                tensor,
+                size=(tgt_h, tgt_w),
+                mode=interp_mode,
+                antialias=interp_mode == "bilinear",
+            )
     else:
         if tensor.shape[-1] != tgt_reso:
             tensor = F.interpolate(

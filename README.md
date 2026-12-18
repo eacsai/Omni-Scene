@@ -17,6 +17,47 @@ In this repository, we provide our code, along with our pre-processed nuScenes d
   <img src="assets/figures/omniscene.jpg" alt=""  width="1100" />
 </div>
 
+## Panoramic Baseline (`panoramic-baseline` branch)
+
+This branch adapts [**Omni-Scene**](https://github.com/WU-CVGL/Omni-Scene) (MIT License) for two-view (`V=2`) equirectangular panoramic novel view synthesis on **Matterport3D / Replica / Residential** (`n=71`) and **360Loc** (`atrium`, `n=500`) at **`160×320`**, **`256×512`**, and **`512×1024`**, used as the **Omni-Scene\*** baseline in [CylinderSplat / CylinderSplat+](https://github.com/wangqww/CylinderSplat).
+
+### Checkpoints (MIT, hosted on Hugging Face [`eacsai/CylinderSplat`](https://huggingface.co/datasets/eacsai/CylinderSplat))
+
+All six `model.safetensors` checkpoints (`371 MB` each, strict `769/769` load) live under `checkpoints/baselines/` with checksums in [`SHA256SUMS`](https://huggingface.co/datasets/eacsai/CylinderSplat/blob/main/SHA256SUMS):
+
+| Checkpoint (`checkpoints/baselines/...`) | Config (`configs/OmniScene/`) | Step | All-Views (WS-PSNR / SSIM / LPIPS / PCC) | Strict `--novel-only` (WS-PSNR / SSIM / LPIPS / PCC) |
+|---|---|---|---|---|
+| `omniscene_mp3d_160x320/model.safetensors` | `omni_gs_160x320_mp3d.py` | 27000 | `24.47 / 0.831 / 0.147 / 0.862` (`[0,1,2]`) | `23.42 / 0.794 / 0.170 / 0.874` (`[1]`) |
+| `omniscene_mp3d_256x512/model.safetensors` | `omni_gs_256x512_mp3d.py` | 12500 | `25.11 / 0.844 / 0.162 / 0.859` (`[0,1,2]`) | `23.92 / 0.808 / 0.188 / 0.872` (`[1]`) |
+| `omniscene_mp3d_512x1024/model.safetensors` | `omni_gs_512x1024_mp3d.py` | 10000 | `24.44 / 0.859 / 0.238 / 0.860` (`[0,1,2]`) | `22.84 / 0.820 / 0.267 / 0.879` (`[1]`) |
+| `omniscene_loc360_160x320/model.safetensors` | `omni_gs_160x320_360Loc.py` | 21000 | `22.87 / 0.745 / 0.182 / 0.841` (`[0,1,2,3]`) | `21.94 / 0.701 / 0.226 / 0.842` (`[1,2]`) |
+| `omniscene_loc360_256x512/model.safetensors` | `omni_gs_256x512_360Loc.py` | 10840 | `24.26 / 0.761 / 0.166 / 0.846` (`[0,1,2,3]`) | `22.71 / 0.708 / 0.219 / 0.847` (`[1,2]`) |
+| `omniscene_loc360_512x1024/model.safetensors` | `omni_gs_512x1024_360Loc.py` | 16250 | `23.58 / 0.736 / 0.276 / 0.847` (`[0,1,2,3]`) | `21.67 / 0.665 / 0.330 / 0.847` (`[1,2]`) |
+
+### Evaluation & Training Quickstart
+
+```bash
+# MP3D / Replica / Residential (n=71; add --novel-only for middle view [1] only)
+CUDA_VISIBLE_DEVICES=0 python evaluate_mp3d_double.py \
+    --py-config configs/OmniScene/omni_gs_256x512_mp3d.py \
+    --ckpt hf_data/checkpoints/baselines/omniscene_mp3d_256x512 \
+    --data-root datasets/pano_grf --output-dir workdirs/eval_mp3d_256 --novel-only --save-vis
+
+# 360Loc atrium (n=500 with --times-per-scene 100; add --novel-only for interior views [1, 2])
+CUDA_VISIBLE_DEVICES=0 python evaluate_360Loc_double.py \
+    --py-config configs/OmniScene/omni_gs_256x512_360Loc.py \
+    --ckpt hf_data/checkpoints/baselines/omniscene_loc360_256x512 \
+    --data-root datasets/360Loc --output-dir workdirs/eval_loc360_256 --times-per-scene 100 --novel-only --save-vis
+
+# 4-GPU DDP training (supports 160x320, 256x512, and 512x1024 configs)
+accelerate launch --config-file configs/accelerate/accel_4proc.yaml train_mp3d_double.py \
+    --py-config configs/OmniScene/omni_gs_256x512_mp3d.py --data-root /path/to/pano_grf --work-dir workdirs/mp3d_256
+accelerate launch --config-file configs/accelerate/accel_4proc.yaml train_360Loc_double.py \
+    --py-config configs/OmniScene/omni_gs_256x512_360Loc.py --data-root /path/to/360Loc --work-dir workdirs/loc360_256
+```
+
+Run CPU tests with `CUDA_VISIBLE_DEVICES="" python -m pytest -v tests/test_panoramic_highres.py`.
+
 ## News
 - 2025/2/27: Our paper is accepted by CVPR 2025!
 - 2025/3/3: Code and data are now available. If you find this repository useful, please give us a star🌟!

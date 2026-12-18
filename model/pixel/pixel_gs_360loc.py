@@ -40,7 +40,8 @@ class PixelGaussian360Loc(BaseModule):
         self.use_checkpoint = use_checkpoint
 
         self.plucker_to_embed = nn.Linear(6, out_embed_dims[0])
-        self.cams_embeds = nn.Parameter(torch.Tensor(num_cams, out_embed_dims[0]))
+        self.cams_embeds = nn.Parameter(torch.empty(num_cams, out_embed_dims[0]))
+        normal_(self.cams_embeds, mean=0.0, std=0.02)
 
         self.down_blocks = nn.ModuleList([])
         in_channels = out_embed_dims[0] + 1 + 1 # concat pseudo depth and conf
@@ -110,8 +111,8 @@ class PixelGaussian360Loc(BaseModule):
             nn.Conv2d(out_embed_dims[0], gs_channels, 1),
         )
         self.opt_act = torch.sigmoid
-        self.scale_act = lambda x: torch.exp(x) * 0.01
-        self.rot_act = lambda x: F.normalize(x, dim=-1)
+        self.scale_act = lambda x: torch.exp(x.clamp(-10.0, 5.5)) * 0.01
+        self.rot_act = lambda x: F.normalize(x, dim=-1, eps=1e-6)
         self.rgb_act = torch.sigmoid
 
         self.delta_clamp = lambda x: x.clamp(-10.0, 6.0)
@@ -182,29 +183,30 @@ class PixelGaussian360Loc(BaseModule):
         features = self.feature_norm(sample)
         bs = origins.shape[0]
 
-        # post-process
+        # post-process Gaussian parameters in FP32 for numerical stability under mixed precision
         _, _, h, w = features.shape
 
-        gaussians = self.to_gaussians(features)
-        gaussians = rearrange(gaussians, "(b v) (n c) h w -> b v (h w n) c",
-                              b=bs, v=self.num_cams, n=1, c=self.gs_channels)
-        offsets = gaussians[..., :3]
-        opacities = self.opt_act(gaussians[..., 3:4])
-        scales = self.scale_act(gaussians[..., 4:7])
-        rotations = self.rot_act(gaussians[..., 7:11])
-        rgbs = self.rgb_act(gaussians[..., 11:14])
+        with torch.cuda.amp.autocast(enabled=False):
+            gaussians = self.to_gaussians(features.float())
+            gaussians = rearrange(gaussians, "(b v) (n c) h w -> b v (h w n) c",
+                                  b=bs, v=self.num_cams, n=1, c=self.gs_channels)
+            offsets = gaussians[..., :3]
+            opacities = self.opt_act(gaussians[..., 3:4])
+            scales = self.scale_act(gaussians[..., 4:7])
+            rotations = self.rot_act(gaussians[..., 7:11])
+            rgbs = self.rgb_act(gaussians[..., 11:14])
 
-        depths_in = rearrange(depths_in, "(b v) c h w-> b v (h w) c", b=bs, v=self.num_cams)
+            depths_in = rearrange(depths_in.float(), "(b v) c h w-> b v (h w) c", b=bs, v=self.num_cams)
 
-        origins = rearrange(origins, "b v h w c -> b v (h w) c")
-        origins = origins.unsqueeze(-2)
-        directions = rearrange(directions, "b v h w c -> b v (h w) c")
-        directions = directions.unsqueeze(-2)
-        means = origins + directions * depths_in[..., None]
-        means = rearrange(means, "b v r n c -> b v (r n) c")
-        means = means + offsets
+            origins = rearrange(origins.float(), "b v h w c -> b v (h w) c")
+            origins = origins.unsqueeze(-2)
+            directions = rearrange(directions.float(), "b v h w c -> b v (h w) c")
+            directions = directions.unsqueeze(-2)
+            means = origins + directions * depths_in[..., None]
+            means = rearrange(means, "b v r n c -> b v (r n) c")
+            means = means + offsets
 
-        gaussians = torch.cat([means, rgbs, opacities, rotations, scales], dim=-1)
+            gaussians = torch.cat([means, rgbs, opacities, rotations, scales], dim=-1)
         features = rearrange(features, "(b v) c h w -> b v (h w) c", b=bs, v=self.num_cams)
 
         return gaussians, features

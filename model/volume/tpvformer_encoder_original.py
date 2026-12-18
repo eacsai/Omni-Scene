@@ -276,14 +276,15 @@ class TPVFormerEncoderOriginal(TransformerLayerSequence):
         ref_3d = ref_3d[None].repeat(bs, 1, 1, 1)
         return ref_3d
 
+    @torch.cuda.amp.autocast(enabled=False)
     def point_sampling(self, reference_points, pc_range, img_metas):
         h, w = list(img_metas[0]["img_shape"])[0]
         lidar2img = []
         for img_meta in img_metas:
             lidar2img.append(img_meta["lidar2img"].cpu())
         lidar2img = np.asarray(lidar2img)
-        lidar2img = reference_points.new_tensor(lidar2img)  # (B, N, 4, 4)
-        reference_points = reference_points.clone()
+        lidar2img = reference_points.new_tensor(lidar2img, dtype=torch.float32)  # (B, N, 4, 4)
+        reference_points = reference_points.clone().float()
 
         reference_points[..., 0:1] = reference_points[..., 0:1] * \
             (pc_range[3] - pc_range[0]) + pc_range[0]
@@ -332,9 +333,10 @@ class TPVFormerEncoderOriginal(TransformerLayerSequence):
 
         return reference_points_cam, tpv_mask
 
+    @torch.cuda.amp.autocast(enabled=False)
     def pano_point_sampling(self, reference_points, pc_range, img_metas):
         # init reference_points
-        reference_points = reference_points.clone()
+        reference_points = reference_points.clone().float()
         reference_points[..., 0:1] = reference_points[..., 0:1] * \
             (pc_range[3] - pc_range[0]) + pc_range[0]
         reference_points[..., 1:2] = reference_points[..., 1:2] * \
@@ -348,7 +350,7 @@ class TPVFormerEncoderOriginal(TransformerLayerSequence):
         # init lidar2img
         lidar2img = []
         for img_meta in img_metas:
-            lidar2img.append(img_meta["lidar2img"])
+            lidar2img.append(img_meta["lidar2img"].to(device=reference_points.device, dtype=torch.float32))
         lidar2img = torch.stack(lidar2img)
         lidar2img = lidar2img[:,:,None,None,:,:].repeat(1,1,D,num_query,1,1)
         num_cams = lidar2img.shape[1]

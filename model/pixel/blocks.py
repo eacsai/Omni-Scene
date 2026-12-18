@@ -9,7 +9,6 @@ import torch.nn as nn
 from mmengine.registry import MODELS
 
 from diffusers.utils import is_torch_version, logging
-from diffusers.utils.torch_utils import apply_freeu
 from diffusers.models.resnet import Downsample2D, ResnetBlock2D, Upsample2D
 from diffusers.models.attention_processor import Attention
 
@@ -18,21 +17,11 @@ from ..utils.typing import *
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
-from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
 from torch import nn
-
-from diffusers.configuration_utils import ConfigMixin, register_to_config
-from diffusers.models.embeddings import ImagePositionalEmbeddings
-from diffusers.utils import USE_PEFT_BACKEND, BaseOutput, deprecate, is_torch_version
-from diffusers.models.attention import BasicTransformerBlock
-from diffusers.models.embeddings import PatchEmbed, PixArtAlphaTextProjection
-from diffusers.models.lora import LoRACompatibleConv, LoRACompatibleLinear
-from diffusers.models.modeling_utils import ModelMixin
-from diffusers.models.normalization import AdaLayerNormSingle
 
 
 @MODELS.register_module()

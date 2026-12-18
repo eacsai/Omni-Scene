@@ -27,6 +27,15 @@ def inverse_sigmoid(x):
     return torch.log(x / (1 - x))
 
 
+def resolve_resolution(cfg):
+    res = cfg.get("resolution", None)
+    if res is None and cfg.get("camera_args", None) is not None:
+        res = cfg.camera_args.get("resolution", None)
+    if res is None:
+        return 160, 320
+    return int(res[0]), int(res[1])
+
+
 def create_logger(log_file=None, is_main_process=False, log_level=logging.INFO):
     logger = logging.getLogger(__name__)
     logger.setLevel(log_level)
@@ -113,6 +122,7 @@ def main(args):
 
     # Generate datasets
     data_root = resolve_pano_grf_root(args.data_root)
+    res_h, res_w = resolve_resolution(cfg)
     eval_batch_size = args.batch_size or dataset_config.get("batch_size_test", dataset_config.batch_size_train)
     val_dataloader = load_MP3D_data(
         eval_batch_size,
@@ -120,6 +130,8 @@ def main(args):
         data_root=data_root,
         novel_only=args.novel_only,
         num_workers=args.num_workers,
+        height=res_h,
+        width=res_w,
     )
 
     my_model, val_dataloader = accelerator.prepare(my_model, val_dataloader)
@@ -127,7 +139,7 @@ def main(args):
 
     eval_out_dir = osp.join(cfg.output_dir, ckpt_tag)
     os.makedirs(eval_out_dir, exist_ok=True)
-    logger.info(f'Data root: {data_root}')
+    logger.info(f'Data root: {data_root} (resolution={res_h}x{res_w})')
     logger.info(f'Eval output dir: {eval_out_dir} (novel_only={args.novel_only}, save_vis={cfg.eval_args.save_vis}, save_ply={cfg.eval_args.save_ply})')
 
     scene_res = {
@@ -153,13 +165,14 @@ def main(args):
         num_pcc_samples = 0
 
         for i_iter, batch in enumerate(val_dataloader):
-            preds, gts = raw_model.forward_test(batch)
+            with accelerator.autocast():
+                preds, gts = raw_model.forward_test(batch)
             bs = preds["img"].shape[0]
             pred_gaussians = preds["gaussian"]
-            pred_imgs = preds["img"]
-            pred_depths = preds["depth"]
-            gt_imgs = gts["img"]
-            gt_depths = gts["depth"]
+            pred_imgs = preds["img"].float()
+            pred_depths = preds["depth"].float()
+            gt_imgs = gts["img"].float()
+            gt_depths = gts["depth"].float()
 
             gt_flat = rearrange(gt_imgs, "b v c h w -> (b v) c h w")
             pred_flat = rearrange(pred_imgs, "b v c h w -> (b v) c h w")
@@ -320,6 +333,7 @@ def main(args):
 
         metrics_payload = {
             "config": args.py_config,
+            "resolution": [res_h, res_w],
             "checkpoint": load_info["weights_file"],
             "loaded_keys": f"{load_info['loaded']}/{load_info['total_model_keys']}",
             "data_root": str(data_root),

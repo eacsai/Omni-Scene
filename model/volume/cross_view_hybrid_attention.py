@@ -148,6 +148,7 @@ class TPVCrossViewHybridAttention(BaseModule):
                 spatial_shapes=None,
                 level_start_index=None):
         identity = query if identity is None else identity
+        query_dtype = query[0].dtype
         if query_pos is not None:
             query = [q + p for q, p in zip(query, query_pos)]
 
@@ -162,43 +163,53 @@ class TPVCrossViewHybridAttention(BaseModule):
         sampling_offsets, attention_weights = \
             self.get_sampling_offsets_and_attention(query)
 
-        if reference_points.shape[-1] == 2:
-            """For each tpv query, it owns `num_Z_anchors` in 3D space that
-            having different heights. After projecting, each tpv query has
-            `num_Z_anchors` reference points in each 2D image. For each
-            referent point, we sample `num_points` sampling points.
+        # mmcv MultiScaleDeformableAttnFunction only supports fp32/fp16 (not bf16),
+        # and sampling coordinates need full FP32 precision under mixed precision.
+        with torch.cuda.amp.autocast(enabled=False):
+            if reference_points.shape[-1] == 2:
+                """For each tpv query, it owns `num_Z_anchors` in 3D space that
+                having different heights. After projecting, each tpv query has
+                `num_Z_anchors` reference points in each 2D image. For each
+                referent point, we sample `num_points` sampling points.
 
-            For `num_Z_anchors` reference points,
-            it has overall `num_points * num_Z_anchors` sampling points.
-            """
-            offset_normalizer = torch.stack(
-                [spatial_shapes[..., 1], spatial_shapes[..., 0]], -1)
+                For `num_Z_anchors` reference points,
+                it has overall `num_points * num_Z_anchors` sampling points.
+                """
+                offset_normalizer = torch.stack(
+                    [spatial_shapes[..., 1], spatial_shapes[..., 0]], -1).float()
 
-            bs, num_query, _, num_Z_anchors, xy = reference_points.shape
-            reference_points = reference_points[:, :, None, :, :, None, :]
-            sampling_offsets = sampling_offsets / \
-                offset_normalizer[None, None, None, :, None, :]
-            bs, num_query, num_heads, num_levels, num_all_points, xy = sampling_offsets.shape  # noqa
-            sampling_offsets = sampling_offsets.view(
-                bs, num_query, num_heads, num_levels, num_Z_anchors,
-                num_all_points // num_Z_anchors, xy)
-            sampling_locations = reference_points + sampling_offsets
-            bs, num_query, num_heads, num_levels, num_points, num_Z_anchors, xy = sampling_locations.shape  # noqa
+                bs, num_query, _, num_Z_anchors, xy = reference_points.shape
+                reference_points = reference_points.float()[:, :, None, :, :, None, :]
+                sampling_offsets = sampling_offsets.float() / \
+                    offset_normalizer[None, None, None, :, None, :]
+                bs, num_query, num_heads, num_levels, num_all_points, xy = sampling_offsets.shape  # noqa
+                sampling_offsets = sampling_offsets.view(
+                    bs, num_query, num_heads, num_levels, num_Z_anchors,
+                    num_all_points // num_Z_anchors, xy)
+                sampling_locations = reference_points + sampling_offsets
+                bs, num_query, num_heads, num_levels, num_points, num_Z_anchors, xy = sampling_locations.shape  # noqa
 
-            sampling_locations = sampling_locations.view(
-                bs, num_query, num_heads, num_levels, num_all_points, xy)
-        else:
-            raise ValueError(
-                f'Last dim of reference_points must be'
-                f' 2, but get {reference_points.shape[-1]} instead.')
+                sampling_locations = sampling_locations.view(
+                    bs, num_query, num_heads, num_levels, num_all_points, xy)
+            else:
+                raise ValueError(
+                    f'Last dim of reference_points must be'
+                    f' 2, but get {reference_points.shape[-1]} instead.')
 
-        if torch.cuda.is_available() and value.is_cuda:
-            output = MultiScaleDeformableAttnFunction.apply(
-                value, spatial_shapes, level_start_index, sampling_locations,
-                attention_weights, 64)
-        else:
-            output = multi_scale_deformable_attn_pytorch(
-                value, spatial_shapes, sampling_locations, attention_weights)
+            value_fp32 = value.float()
+            sampling_locations_fp32 = sampling_locations.float()
+            attention_weights_fp32 = attention_weights.float()
+
+            if torch.cuda.is_available() and value_fp32.is_cuda:
+                output = MultiScaleDeformableAttnFunction.apply(
+                    value_fp32, spatial_shapes, level_start_index,
+                    sampling_locations_fp32, attention_weights_fp32, 64)
+            else:
+                output = multi_scale_deformable_attn_pytorch(
+                    value_fp32, spatial_shapes, sampling_locations_fp32,
+                    attention_weights_fp32)
+
+        output = output.to(query_dtype)
 
         # output = multi_scale_deformable_attn_pytorch(
         #                 value, spatial_shapes, sampling_locations, attention_weights)

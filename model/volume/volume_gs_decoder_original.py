@@ -182,28 +182,30 @@ class VolumeGaussianDecoderOriginal(BaseModule):
             gaussians = self.gs_decoder(gaussians)
             gaussians = gaussians.view(bs, w, h, z, self.gpv, -1)
         #print("after decode:{}".format(torch.cuda.memory_allocated(0)))
-        gs_offsets_x = self.pos_act(gaussians[..., :1]) * self.offset_max[0] # bs, w, h, z, 3
-        gs_offsets_y = self.pos_act(gaussians[..., 1:2]) * self.offset_max[1] # bs, w, h, z, 3
-        gs_offsets_z = self.pos_act(gaussians[..., 2:3]) * self.offset_max[2] # bs, w, h, z, 3
-        #gs_offsets = gaussians[..., :3]
-        gs_positions = torch.cat([gs_offsets_x, gs_offsets_y, gs_offsets_z], dim=-1) + self.gs_anchors[:, :, :, :, None, :]
-        x = torch.cat([gs_positions, gaussians[..., 3:]], dim=-1)
-        rgbs = self.rgb_act(x[..., 3:6])
-        opacity = self.opacity_act(x[..., 6:7])
-        rotation = self.rot_act(x[..., 7:11])
-        scale_x = self.scale_act(x[..., 11:12]) * self.scale_max[0]
-        scale_y = self.scale_act(x[..., 12:13]) * self.scale_max[1]
-        scale_z = self.scale_act(x[..., 13:14]) * self.scale_max[2]
+        with torch.cuda.amp.autocast(enabled=False):
+            gaussians = gaussians.float()
+            gs_offsets_x = self.pos_act(gaussians[..., :1]) * self.offset_max[0] # bs, w, h, z, 3
+            gs_offsets_y = self.pos_act(gaussians[..., 1:2]) * self.offset_max[1] # bs, w, h, z, 3
+            gs_offsets_z = self.pos_act(gaussians[..., 2:3]) * self.offset_max[2] # bs, w, h, z, 3
+            #gs_offsets = gaussians[..., :3]
+            gs_positions = torch.cat([gs_offsets_x, gs_offsets_y, gs_offsets_z], dim=-1) + self.gs_anchors[:, :, :, :, None, :].float()
+            x = torch.cat([gs_positions, gaussians[..., 3:]], dim=-1)
+            rgbs = self.rgb_act(x[..., 3:6])
+            opacity = self.opacity_act(x[..., 6:7])
+            rotation = self.rot_act(x[..., 7:11])
+            scale_x = self.scale_act(x[..., 11:12]) * self.scale_max[0]
+            scale_y = self.scale_act(x[..., 12:13]) * self.scale_max[1]
+            scale_z = self.scale_act(x[..., 13:14]) * self.scale_max[2]
 
-        if debug:
-            opacity[:] = 1.0
-            scale_x[:] = 0.5
-            scale_y[:] = 0.5
-            scale_z[:] = 0.5
-            rgbs[..., 0] = 1.0
-            rgbs[..., 1] = 0.0
-            rgbs[..., 2] = 0.0
+            if debug:
+                opacity[:] = 1.0
+                scale_x[:] = 0.5
+                scale_y[:] = 0.5
+                scale_z[:] = 0.5
+                rgbs[..., 0] = 1.0
+                rgbs[..., 1] = 0.0
+                rgbs[..., 2] = 0.0
 
-        gaussians = torch.cat([gs_positions, rgbs, opacity, rotation, scale_x, scale_y, scale_z], dim=-1) # bs, w, h, z, gpv, 14
-    
+            gaussians = torch.cat([gs_positions, rgbs, opacity, rotation, scale_x, scale_y, scale_z], dim=-1) # bs, w, h, z, gpv, 14
+
         return gaussians

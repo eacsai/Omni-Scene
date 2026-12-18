@@ -1,13 +1,17 @@
 """Stripped version of https://github.com/richzhang/PerceptualSimilarity/tree/master/models"""
 
+import math
+from collections import namedtuple
+from typing import Optional, Tuple
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+import torch.utils.checkpoint
 from torchvision import models
-from collections import namedtuple
 # from torchmetrics import PearsonCorrCoef
 
 from taming.util import get_ckpt_path
-import math
 
 class LossDepthTV(nn.Module):
     def __init__(self, use_second_derivative=False, sigma_image=False, near=0.1, far=1000.0):
@@ -37,8 +41,19 @@ class LossDepthTV(nn.Module):
 
 class LPIPS(nn.Module):
     # Learned perceptual metric
-    def __init__(self, use_dropout=True):
+    def __init__(
+        self,
+        use_dropout: bool = True,
+        use_lpips_checkpoint: bool = False,
+        lpips_max_hw: Optional[Tuple[int, int]] = None,
+    ):
         super().__init__()
+        self.use_lpips_checkpoint = bool(use_lpips_checkpoint)
+        self.lpips_max_hw = (
+            (int(lpips_max_hw[0]), int(lpips_max_hw[1]))
+            if lpips_max_hw is not None
+            else None
+        )
         self.scaling_layer = ScalingLayer()
         self.chns = [64, 128, 256, 512, 512]  # vg16 features
         self.net = vgg16(pretrained=True, requires_grad=False)
@@ -66,20 +81,55 @@ class LPIPS(nn.Module):
         model.load_state_dict(torch.load(ckpt, map_location=torch.device("cpu")), strict=False)
         return model
 
-    def forward(self, input, target):
+    def _forward_impl(self, input, target):
         in0_input, in1_input = (self.scaling_layer(input), self.scaling_layer(target))
-        outs0, outs1 = self.net(in0_input), self.net(in1_input)
+        outs0 = self.net(in0_input)
+        if not in1_input.requires_grad:
+            with torch.no_grad():
+                outs1 = self.net(in1_input)
+        else:
+            outs1 = self.net(in1_input)
         feats0, feats1, diffs = {}, {}, {}
         lins = [self.lin0, self.lin1, self.lin2, self.lin3, self.lin4]
         for kk in range(len(self.chns)):
             feats0[kk], feats1[kk] = normalize_tensor(outs0[kk]), normalize_tensor(outs1[kk])
             diffs[kk] = (feats0[kk] - feats1[kk]) ** 2
 
-        res = [spatial_average(lins[kk].model(diffs[kk]), keepdim=True) for kk in range(len(self.chns))]
+        res = [spatial_average(lins[kk].model(diffs[kk]), keepdim=True).float() for kk in range(len(self.chns))]
         val = res[0]
         for l in range(1, len(self.chns)):
-            val += res[l]
+            val = val + res[l]
         return val
+
+    def forward(self, input, target):
+        if self.lpips_max_hw is not None:
+            max_h, max_w = self.lpips_max_hw
+            if input.shape[-2] > max_h or input.shape[-1] > max_w:
+                input = F.interpolate(
+                    input,
+                    size=(max_h, max_w),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                )
+            if target.shape[-2] > max_h or target.shape[-1] > max_w:
+                target = F.interpolate(
+                    target,
+                    size=(max_h, max_w),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                )
+
+        if (
+            self.use_lpips_checkpoint
+            and torch.is_grad_enabled()
+            and (input.requires_grad or target.requires_grad)
+        ):
+            return torch.utils.checkpoint.checkpoint(
+                self._forward_impl, input, target, use_reentrant=False
+            )
+        return self._forward_impl(input, target)
 
 
 class ScalingLayer(nn.Module):
@@ -141,18 +191,14 @@ class vgg16(torch.nn.Module):
         return out
 
 
-def normalize_tensor(x,eps=1e-10):
-    norm_factor = torch.sqrt(torch.sum(x**2,dim=1,keepdim=True))
-    return x/(norm_factor+eps)
+def normalize_tensor(x, eps=1e-10):
+    x_fp32 = x.float()
+    norm_factor = torch.sqrt(torch.sum(x_fp32 ** 2, dim=1, keepdim=True) + eps * eps)
+    return x_fp32 / (norm_factor + eps)
 
 
 def spatial_average(x, keepdim=True):
-    return x.mean([2,3],keepdim=keepdim)
-
-
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+    return x.mean([2, 3], keepdim=keepdim)
 
 
 class DummyLoss(nn.Module):
